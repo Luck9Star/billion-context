@@ -206,36 +206,74 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
         if (row.declaredRid !== undefined) {
             const hit = prevByRid.get(row.declaredRid);
-            if (hit === undefined || consumedPrev.has(hit.rid!) || hit.msgid === EGRESS_SYSTEM_MSGID) continue;
-            // #8908 migration (review Finding 1): a res row recorded BEFORE the
-            // `dir` attribute carries a dir-less tag; echoed back it computes
-            // direction "req" (buildEgressViewRows), so the direction guard below
-            // would reject it and re-record a duplicate res row. A row that
-            // DECLARES a res ledger row's rid and content-matches it IS that res
-            // row coming home — absorb it (adopt 'res'). A req migration's ledger
-            // row is 'req', so it is NOT absorbed here and still reaches the diff
-            // as a U op (#8781 convergence guarantee preserved).
-            if (hit.direction === "res" && egressEchoContentEq(hit.bytes, row.bytes)) {
-                row.rid = hit.rid;
-                row.msgid = hit.msgid;
-                row.direction = hit.direction;
-                row.bytes = hit.bytes;
-                consumedPrev.add(hit.rid!);
-                continue;
+            let absorbed = false;
+            if (hit !== undefined && !consumedPrev.has(hit.rid!) && hit.msgid !== EGRESS_SYSTEM_MSGID) {
+                // #8908 migration (review Finding 1): a res row recorded BEFORE the
+                // `dir` attribute carries a dir-less tag; echoed back it computes
+                // direction "req" (buildEgressViewRows), so the direction guard below
+                // would reject it and re-record a duplicate res row. A row that
+                // DECLARES a res ledger row's rid and content-matches it IS that res
+                // row coming home — absorb it (adopt 'res'). A req migration's ledger
+                // row is 'req', so it is NOT absorbed here and still reaches the diff
+                // as a U op (#8781 convergence guarantee preserved).
+                if (hit.direction === "res" && egressEchoContentEq(hit.bytes, row.bytes)) {
+                    row.rid = hit.rid;
+                    row.msgid = hit.msgid;
+                    row.direction = hit.direction;
+                    row.bytes = hit.bytes;
+                    consumedPrev.add(hit.rid!);
+                    absorbed = true;
+                } else if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) {
+                    // The declaredRid points at a row of the wrong direction — it is
+                    // not this row's ledger entry; fall through to the stamped-bytes
+                    // check below (#9014).
+                } else if (row.direction !== "res") {
+                    // #8908: ONLY a res echo is absorbed here. A req row coming back
+                    // (including a legacy h_→r<rid> id migration) is a real event the
+                    // diff must handle (a U op, exempted by isServerIdMigrationU) — not
+                    // an echo to swallow. Absorbing req rows would erase the migration U
+                    // and break the #8781 convergence guarantee. A req row also gets NO
+                    // stamped-bytes fall-through (#9014): it must reach the diff.
+                    continue;
+                } else if (egressEchoContentEq(hit.bytes, row.bytes)) {
+                    row.rid = hit.rid;
+                    row.msgid = hit.msgid;
+                    row.direction = hit.direction ?? row.direction;
+                    row.bytes = hit.bytes;
+                    consumedPrev.add(hit.rid!);
+                    absorbed = true;
+                }
+                // else: the declared rid hit a same-direction row whose content
+                // drifted — not this row's entry; fall through to the stamped-bytes
+                // check below (#9014).
             }
-            if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
-            // #8908: ONLY a res echo is absorbed here. A req row coming back
-            // (including a legacy h_→r<rid> id migration) is a real event the
-            // diff must handle (a U op, exempted by isServerIdMigrationU) — not
-            // an echo to swallow. Absorbing req rows would erase the migration U
-            // and break the #8781 convergence guarantee.
-            if (row.direction !== "res") continue;
-            if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
-            row.rid = hit.rid;
-            row.msgid = hit.msgid;
-            row.direction = hit.direction ?? row.direction;
-            row.bytes = hit.bytes;
-            consumedPrev.add(hit.rid!);
+            if (!absorbed) {
+                // #9014 (claim 2): the declaredRid channel failed (missed, or points
+                // at the wrong row) — but the row still carries its server-stamped
+                // `r<rid>` in the bytes. Consult that channel against a live RES row
+                // before the row flows to the diff as a brand-new insert: an unabsorbed
+                // res echo would be D-retired and re-inserted above the tail every
+                // turn (#9014's perpetual re-insert loop). The target must be a res
+                // row — a res echo's stamped identity is a res ledger row; anything
+                // else is an anomaly left to the diff. Content is confirmation only
+                // (#8953). No h_ fault here: the fault surface is unchanged.
+                const stampedBid = egressRowBytesId(row.bytes);
+                if (stampedBid !== undefined && EGRESS_R_ROOT_RE.test(stampedBid)) {
+                    const stamp = prevByRid.get(Number(stampedBid.slice(1)));
+                    if (stamp !== undefined && stamp.direction === "res" && stamp.msgid !== EGRESS_SYSTEM_MSGID && !consumedPrev.has(stamp.rid!) && egressEchoContentEq(stamp.bytes, row.bytes)) {
+                        row.rid = stamp.rid;
+                        row.msgid = stamp.msgid;
+                        row.direction = stamp.direction;
+                        row.bytes = stamp.bytes;
+                        // The shifted tag's declaredRid is dead — re-point it at the
+                        // adopted rid so the diff/upsert binds the absorbed row to its
+                        // ledger row (declaredRid would otherwise shadow the adopted
+                        // rid and re-insert it, colliding with the live row).
+                        row.declaredRid = stamp.rid;
+                        consumedPrev.add(stamp.rid!);
+                    }
+                }
+            }
             continue;
         }
         // #8953 (owner ruling 2026-12-19): identity is the ONLY absorption

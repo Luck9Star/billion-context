@@ -324,3 +324,68 @@ test("#8908 review (duplicate content): absorption is located by rid, NEVER by c
     assert.equal(firstAfter.length, 1, `rid 1 must stay a single row, got ${firstAfter.length}`);
     assert.equal(bytesOf(1), firstBytes, "rid 1's bytes must be untouched by a duplicate-content fresh row");
 });
+
+// --- #9014 (claim 2): the server-stamped r<rid> bytes fallback when the
+// declaredRid tag was shifted by a kernel collision. An unabsorbed res echo is
+// D-retired and re-inserted above the tail every turn — the perpetual re-insert
+// loop of #9014. The fallback consults the stamped bytes id against a live RES
+// row, content as confirmation only (#8953). ---
+
+test("#9014 (claim 2): a res echo whose declaredRid tag was shifted to a dead rid is absorbed via its server-stamped r<rid> — no D+I churn", () => {
+    const st = openStore();
+    const sid = "s-9014-shifted-declaredrid";
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
+    recordEgressGenerationOrphan({
+        store: st,
+        sessionId: sid,
+        message: orphan(H(9), "the answer"),
+        nowMs: (now += 1_000),
+    });
+    const before = flowRows(st, sid);
+    const resRid = before.find((r) => r.msgid === "")!.rid;
+    assert.ok(resRid > 0, `expected a res orphan rid, got ${JSON.stringify(before)}`);
+    // The client echoes the reply, but a kernel tag collision shifted the row's
+    // rid tag to a rid that matches no ledger row (99). The server-stamped
+    // r<rid> in the bytes still points at the live res row. Without the #9014
+    // fallback the shifted declaredRid misses, the bytes channel is never
+    // consulted, and the res row is D-retired + re-inserted above the tail —
+    // every turn, forever.
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(`r${resRid}`, TAG(99) + "the answer", "assistant")]);
+    const after = flowRows(st, sid);
+    assert.equal(after.length, before.length,
+        `shifted-tag res echo must reconcile silently via its stamped r<rid>, got new rows: ${JSON.stringify(after.slice(before.length))}`);
+});
+
+test("#9014 (claim 2): content is still confirmation — a shifted-tag res echo whose content DRIFTED is not absorbed and flows to the diff fresh", () => {
+    const st = openStore();
+    const sid = "s-9014-drift-not-absorbed";
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
+    recordEgressGenerationOrphan({
+        store: st,
+        sessionId: sid,
+        message: orphan(H(9), "the answer"),
+        nowMs: (now += 1_000),
+    });
+    const before = flowRows(st, sid);
+    const resRid = before.find((r) => r.msgid === "")!.rid;
+    // Same shifted tag, but the content drifted — the stamped-bytes fallback
+    // must NOT absorb it (#8953: content is confirmation, the locating key).
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(`r${resRid}`, TAG(99) + "a DIFFERENT answer", "assistant")]);
+    const after = flowRows(st, sid);
+    assert.ok(after.length > before.length,
+        `a drifted res echo must not be silently absorbed, got identical rows: ${JSON.stringify(after)}`);
+});
+
+test("#9014 (claim 2): the stamped-bytes fallback targets RES rows only — a shifted-tag echo whose bytes id points at a req row is not absorbed", () => {
+    const st = openStore();
+    const sid = "s-9014-req-target-rejected";
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
+    const before = flowRows(st, sid);
+    // A row whose declaredRid missed but whose bytes id points at the REQ row
+    // (rid 1): the fallback requires a res target — a res echo's stamped
+    // identity is a res ledger row. The row flows to the diff fresh.
+    turn(st, sid, [M("u1", TAG(1) + "q"), M("r1", TAG(99) + "q", "user")]);
+    const after = flowRows(st, sid);
+    assert.ok(after.length > before.length,
+        `a req-target fallback must not absorb, got identical rows: ${JSON.stringify(after)}`);
+});

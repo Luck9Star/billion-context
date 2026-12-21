@@ -945,10 +945,15 @@ export function upsertEgressRows(
         // from the store frontier, dense/monotonic/never-reused). A row whose
         // bind was attempted and rejected by a guard reallocates instead — its
         // stamped number would collide with the existing prev row it failed to
-        // bind. A row with no rid at all (kernel output) allocates above the
-        // frontier.
+        // bind. The `!prevByRid.has(r.rid)` guard closes the shifted-tag hole
+        // (#9014): a kernel collision can shift declaredRid onto a DEAD rid, so
+        // the declaredRid bind misses (existing === undefined) yet the stamped
+        // bytes rid still names a LIVE prev row — standing on that number would
+        // re-issue a rid the flow already used (EgressStateCorruptError:
+        // duplicate row id). Such a row reallocates above the frontier instead.
+        // A row with no rid at all (kernel output) allocates above the frontier.
         let insRid: number;
-        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1) {
+        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
             insRid = r.rid;
             if (insRid > rid) rid = insRid;
         } else {
