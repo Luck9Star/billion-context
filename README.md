@@ -1,3 +1,58 @@
+> **Fork 维护说明（`Luck9Star/billion-context` · 分支 `v0.1.219-patched`）**
+>
+> - **上游基线**：[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) tag [`v0.1.219`](https://github.com/ranxianglei/billion-context/releases/tag/v0.1.219)（`9c4e7d4`）；`master` 保留为干净的上游镜像（不提交本地改动，方便随时 `Sync fork`）。
+> - **构建与发布**：精简后的 Public GitHub Action [`.github/workflows/build-patched-release.yml`](./.github/workflows/build-patched-release.yml)（已移除上游 30 个 workflow），固定 `BILI_DATA_CHANNEL=main npm run build` 打包（保留生产数据目录 `~/.local/share/billion-context/sessions`），制品发布至 [GitHub Releases](https://github.com/Luck9Star/billion-context/releases)（当前最新：[`v0.1.219-patched.2`](https://github.com/Luck9Star/billion-context/releases/tag/v0.1.219-patched.2) / `abd5ee5`）。
+> - **版本号策略**：`package.json` 刻意保持 `0.1.219`，以便上游发布正式版（如 `v0.1.220`）时可直接用 `pi update --all` 无缝覆盖升级。
+
+### 已合入补丁清单（共 15 项）
+
+| # | 分类 | 上游 PR / Issue | Fork Commit | 解决的问题与核心改动 | 改动范围 | 备注 / 与上游差异 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 存储与写放大 | [PR #5597](https://github.com/ranxianglei/billion-context/pull/5597) / [#5589](https://github.com/ranxianglei/billion-context/issues/5589) | [`da64222`](https://github.com/Luck9Star/billion-context/commit/da64222) · [`1d9c121`](https://github.com/Luck9Star/billion-context/commit/1d9c121) | 反转 `refs` 为 `byRef` 时跳过 `bili:ref-floor`，消除永久 `DIGEST DRIFT` / `path=full` 写放大 | `src/session.ts`, `src/state-hydration.ts`, `src/storage/ingest.ts`, `src/storage/shadow.ts` | 已移除 PR 夹带的孤立 `#5589-C` 测试（`issue5589-orphan-journal-ghost.test.ts`）以保留 `v0.1.219` `orphan_blocks` merge 语义，并纳入 `storage-orphan-representable.test.ts` 验证 |
+| 2 | 存储与写放大 | [Issue #6058](https://github.com/ranxianglei/billion-context/issues/6058) | [`9c7dc63`](https://github.com/Luck9Star/billion-context/commit/9c7dc63) | 将 `WAL_CHECKPOINT_EVERY_INGESTS` 从 `20` 调高至 `100`，降低 WAL checkpoint 频率 | `src/storage/store.ts`（1 行常量） | 本地参数调优，非上游 PR |
+| 3 | 存储与写放大 | [PR #8903](https://github.com/ranxianglei/billion-context/pull/8903) / [#8899](https://github.com/ranxianglei/billion-context/issues/8899) | [`0a106ea`](https://github.com/Luck9Star/billion-context/commit/0a106ea) | `dbFileIsAlreadyWal` 改为 `openSync + readSync` 仅读 100 字节头，避免启动时全量读入多 GB `index.db` | `src/storage/store.ts` | 跳过 `CHANGELOG.md` |
+| 4 | 存储与写放大 | [PR #8116](https://github.com/ranxianglei/billion-context/pull/8116) / [#8115](https://github.com/ranxianglei/billion-context/issues/8115) | [`f9f56b5`](https://github.com/Luck9Star/billion-context/commit/f9f56b5) | 增量 ingest 增加 `seenIdentity` 判重，拒绝计划内重复身份增量并回退 full，防 `tailSeqs` 错位锁死 | `src/storage/store.ts` | — |
+| 5 | 存储与写放大 | [PR #8638](https://github.com/ranxianglei/billion-context/pull/8638) / [#8637](https://github.com/ranxianglei/billion-context/issues/8637) | [`5de86c5`](https://github.com/Luck9Star/billion-context/commit/5de86c5) | `dead_refs` 跳过未变更槽位并批量 upsert（`deadRefBatches`） | `src/storage/store.ts`, `src/storage/mysql.ts` | — |
+| 6 | 存储与写放大 | [PR #6986](https://github.com/ranxianglei/billion-context/pull/6986) | [`a9991e6`](https://github.com/Luck9Star/billion-context/commit/a9991e6) | `jsonWriter=off` 下 `inFlight > 0` 时推迟索引构建到 `debounceMs`，`flushSync` 跳过已落盘 revision | `src/persist.ts` | 权衡：请求进行中遭遇 `SIGKILL` 会少落最后 1 轮内存态 |
+| 7 | 存储与写放大 | [PR #8370](https://github.com/ranxianglei/billion-context/pull/8370) / [#8368](https://github.com/ranxianglei/billion-context/issues/8368) | [`6b9ac6c`](https://github.com/Luck9Star/billion-context/commit/6b9ac6c) | `bili storage repair` 仅在确诊 SQLite 损坏时允许修复，遇 `database is locked` 拒绝用旧备份覆盖 | `src/storage-backup-repair.ts` | `#8369` 的超集 |
+| 8 | 外部摘要 | [PR #8683](https://github.com/ranxianglei/billion-context/pull/8683) | [`c8f00bf`](https://github.com/Luck9Star/billion-context/commit/c8f00bf) | 外部摘要输入超预算时优先裁剪可选 `reference`，且不计入服务故障、不触发熔断 | `src/external-summary-compress.ts`, `src/external-summary-http.ts`, `src/external-summary.ts`, `src/stream.ts` | 与 `#7665` 共同修改 `external-summary-compress.ts`，两者逻辑完整并存 |
+| 9 | 外部摘要 | [PR #7665](https://github.com/ranxianglei/billion-context/pull/7665) / [#7655](https://github.com/ranxianglei/billion-context/issues/7655) · [#8146](https://github.com/ranxianglei/billion-context/issues/8146) | [`d5078cc`](https://github.com/Luck9Star/billion-context/commit/d5078cc) | 将 `applyConfiguredCompression` 中的 `revisionEpoch` 守卫替换为 `stateFingerprint`（`messageRefs.byRaw` 键集合指纹），避免用量结算等 `markDirty` 写入误杀在途外部摘要 | `src/external-summary-compress.ts` | 已补齐 2026-12-12 / 12-14 本地临时补丁，纳入 `tests/external-summary-runtime.test.ts` |
+| 10 | 客户端与稳定性 | [PR #8659](https://github.com/ranxianglei/billion-context/pull/8659) / [#8657](https://github.com/ranxianglei/billion-context/issues/8657) | [`640a992`](https://github.com/Luck9Star/billion-context/commit/640a992) | `forwardTool` POST `/__bili/plugin/tool` 加 `connection: "close"`，避免 `slow-ingest` 阻塞导致复用连接被回收报 `fetch failed` | `src/mcp.ts` | — |
+| 11 | 客户端与稳定性 | [PR #8606](https://github.com/ranxianglei/billion-context/pull/8606) / [#8605](https://github.com/ranxianglei/billion-context/issues/8605) | [`46ed8ea`](https://github.com/Luck9Star/billion-context/commit/46ed8ea) | 识别 Claude Code 新版原生纯文本 `<summary>` 压缩提示语，修复 `automatic compaction failed` | `src/degenerate-turn.ts` | — |
+| 12 | 客户端与稳定性 | [PR #8807](https://github.com/ranxianglei/billion-context/pull/8807) / [#7871](https://github.com/ranxianglei/billion-context/issues/7871) | [`1fe0bf2`](https://github.com/Luck9Star/billion-context/commit/1fe0bf2) | 将 `WATCHER_HEARTBEAT_GRACE_MS` 从 `15_000` 调高至 `180_000`，避免宿主 GC/高负载卡顿被 watchdog 误杀 | `src/server.ts` | — |
+| 13 | Antigravity / Codex | [PR #7914](https://github.com/ranxianglei/billion-context/pull/7914) / [#8673](https://github.com/ranxianglei/billion-context/issues/8673) | [`b0b249d`](https://github.com/Luck9Star/billion-context/commit/b0b249d) | 将携带 Gemini `thoughtSignature` 的消息纳入 kernel `turn-integrity` 锚点，防止并行 `read_file` 批被截断报 400 | `kernel/src/turn-integrity.ts` | 未修改 `kernel/package.json` 版本号与 lockfile |
+| 14 | Antigravity / Codex | [PR #8713](https://github.com/ranxianglei/billion-context/pull/8713) / [#8711](https://github.com/ranxianglei/billion-context/issues/8711) | [`c170432`](https://github.com/Luck9Star/billion-context/commit/c170432) | Antigravity `<CONTEXT_SUMMARY>` 压缩重放且丢失 >50% 活跃折叠覆盖时，渲染前先 rebase 旧 fold | `src/server/prepare-google.ts`, `src/v1internal.ts` | — |
+| 15 | Antigravity / Codex | [PR #8795](https://github.com/ranxianglei/billion-context/pull/8795) / [#8793](https://github.com/ranxianglei/billion-context/issues/8793) | [`f4b580c`](https://github.com/Luck9Star/billion-context/commit/f4b580c) | Codex idle nudge 仅在回复完成后计数，并允许一次 `OVER-LIMIT` 首折救援 | `src/loop/core.ts`, `src/server.ts`, `src/server/handle.ts`, `src/server/prepare-responses.ts`, `src/server/relay.ts`, `src/session-self-heal.ts` | — |
+
+### 已知未合入项（下次升级重点核对）
+
+- [#8983](https://github.com/ranxianglei/billion-context/issues/8983) / [#8473](https://github.com/ranxianglei/billion-context/issues/8473) / [#8831](https://github.com/ranxianglei/billion-context/issues/8831)：Preflight 约 4 次折叠后死锁、图片 token 低估导致超窗，目前上游无成熟独立修复 PR，遇到单会话卡死可用 `bili sessions rm <uuid>` 恢复。
+- [#8658](https://github.com/ranxianglei/billion-context/issues/8658)：`compress` 批量中单个范围已折叠导致整批被拒，上游补丁尚未推送。
+- [#8617](https://github.com/ranxianglei/billion-context/issues/8617)：多实例共享 `index.db` 时旧 `-wal` 在关闭时可能截断主库（本地已通过对齐 `~/.claude.json` `BILI_MCP_PROXY` 为 `:18789` 修复 `split-brain`）。
+- [#8663](https://github.com/ranxianglei/billion-context/issues/8663)：VS Code Claude Code 扩展未装 `SubagentStart` hook 时子代理混入父会话拉低缓存命中率。
+
+### 跟进官方升级与协作核对方法
+
+当官方发布新正式版（如 `v0.1.220`）时，先一键核查上述 14 个上游 PR 是否已合并：
+
+```bash
+for pr in 5597 8903 8116 8638 6986 8370 8683 7665 8659 8606 8807 7914 8713 8795; do
+  gh pr view "$pr" -R ranxianglei/billion-context --json number,state,mergedAt,mergeCommit --jq '"#\(.number) \(.state) merged=\(.mergedAt // "no") \(.mergeCommit.oid[0:9] // "")"'
+done
+```
+
+若需要确认某个已合并 PR 的 `mergeCommit` 是否真的进到了新版本 tag（例如 `v0.1.220`）：
+
+```bash
+git fetch upstream tag v0.1.220 --no-tags
+git merge-base --is-ancestor <mergeCommit> v0.1.220 && echo "已包含" || echo "未包含"
+```
+
+- **路径 A（全部关键补丁已进新版本）**：直接运行 `pi update --all` 切回官方版（因 `package.json` 保持 `0.1.219`，且双安装已软链收敛至 `~/.pi/agent/npm/node_modules/billion-context`，`bili` CLI 会同步升级）。
+- **路径 B（仍有未合入项）**：在 fork 上基于新 tag 切分支（如 `v0.1.220-patched`），仅迁移尚未进入新 tag 的补丁提交与 `.github/workflows/build-patched-release.yml`（同时复核 `#6058` 的 `WAL_CHECKPOINT_EVERY_INGESTS` 是否需要保留），推送后由 GitHub Actions 自动测试并发布新版 Release。
+
+---
+
 # billion-context
 
 <p align="center"><a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a> | <a href="./README.ja.md">日本語</a> | <a href="./README.ko.md">한국어</a></p>
