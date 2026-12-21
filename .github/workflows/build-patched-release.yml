@@ -8,7 +8,7 @@ on:
       release_tag:
         description: GitHub Release tag to publish
         required: false
-        default: v0.1.219-patched.1
+        default: v0.1.219-patched.2
 
 permissions:
   contents: write
@@ -46,6 +46,7 @@ jobs:
             tests/duplicate-tail-row-alignment.test.ts \
             tests/external-summary-http.test.ts \
             tests/external-summary-input-budget.test.ts \
+            tests/external-summary-runtime.test.ts \
             tests/issue2155-self-heal.test.ts \
             tests/issue2612-compaction-draft-tail.test.ts \
             tests/issue3129-v1internal.test.ts \
@@ -86,14 +87,14 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.1' }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.2' }}
         run: |
           cat > release-notes.md << 'EOF'
           Patched build based on `ranxianglei/billion-context` tag `v0.1.219` (`9c4e7d4b4e6df7272387fee4f18ad6fac55d2c8b`).
           `package.json` version intentionally remains `0.1.219` for seamless upgrade when upstream publishes `v0.1.220`.
           Built with `BILI_DATA_CHANNEL=main npm run build`.
 
-          Included fixes (14):
+          Included fixes (15):
           - PR #5597: skip `bili:ref-floor` when inverting refs into `byRef` (stops permanent `DIGEST DRIFT` / full re-ingest write amplification)
           - Issue #6058 tuning: `WAL_CHECKPOINT_EVERY_INGESTS` raised to `100`
           - PR #8903: read only the 100-byte header in `dbFileIsAlreadyWal`
@@ -105,6 +106,7 @@ jobs:
           - PR #8807: raise `WATCHER_HEARTBEAT_GRACE_MS` to `180_000`
           - PR #8370: refuse `storage repair` without confirmed SQLite corruption
           - PR #8683: external-summary over-budget range is not a summarizer outage
+          - PR #7665: replace `revisionEpoch` guard with state fingerprint in external summary compression (prevents `cancelled or session changed` loop)
           - PR #7914: include Gemini `thoughtSignature` carriers in kernel turn-integrity anchor
           - PR #8713: rebase stale folds before Antigravity compact replay
           - PR #8795: settle Codex idle nudges on completion and allow one OVER-LIMIT first-fold rescue
