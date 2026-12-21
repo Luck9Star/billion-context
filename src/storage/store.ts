@@ -91,7 +91,7 @@ import type { MessageContentStore } from "acp-kernel";
  *  ingest path; a failed checkpoint is logged and forgotten — the next tick
  *  retries. File-size reclamation is a separate concern: an explicit
  *  journal_size_limit (when configured) or an operator's ?vacuum=full. */
-const WAL_CHECKPOINT_EVERY_INGESTS = 20;
+const WAL_CHECKPOINT_EVERY_INGESTS = 100;
 
 /** PR #4725 N3: covered-seq span point queries chunk the msg_id IN (…) list
  *  to stay under SQLite's 999 bound-parameter limit (1 session id + 500). */
