@@ -1,0 +1,121 @@
+name: Build Patched Release
+
+on:
+  push:
+    branches: [v0.1.219-patched]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: GitHub Release tag to publish
+        required: false
+        default: v0.1.219-patched.1
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install --ignore-scripts --no-fund --no-audit
+
+      - name: Typecheck (kernel + pi-subagents + root)
+        run: npm run pretypecheck && npm run typecheck
+
+      - name: Run kernel regression test (#7914)
+        run: node --import tsx --test kernel/tests/issue7913-gemini-thought-signature-turn-integrity.test.ts
+
+      - name: Run targeted regression tests
+        run: |
+          node --import ./tests/preload-test-env.mjs --import tsx --test \
+            tests/duplicate-tail-row-alignment.test.ts \
+            tests/external-summary-http.test.ts \
+            tests/external-summary-input-budget.test.ts \
+            tests/issue2155-self-heal.test.ts \
+            tests/issue2612-compaction-draft-tail.test.ts \
+            tests/issue3129-v1internal.test.ts \
+            tests/issue5589-orphan-journal-ghost.test.ts \
+            tests/issue5589-ref-floor-parity.test.ts \
+            tests/issue5677-drift-field-diag.test.ts \
+            tests/issue5744-incremental-refs.test.ts \
+            tests/issue7871-watchdog-owner-stall-grace.test.ts \
+            tests/issue8657-mcp-tool-connection-close.test.ts \
+            tests/issue8899-wal-header-read.test.ts \
+            tests/storage-backend-contract.test.ts \
+            tests/storage-backup-repair.test.ts \
+            tests/storage-writer-off-clean-evict.test.ts \
+            tests/storage-writer-off-in-flight.test.ts \
+            tests/wire-contract.test.ts
+
+      - name: Build production dist (BILI_DATA_CHANNEL=main)
+        run: BILI_DATA_CHANNEL=main npm run build
+
+      - name: Pack tarball and SHA256 checksum
+        run: |
+          npm pack
+          TARBALL=$(ls billion-context-*.tgz | head -n 1)
+          cp "$TARBALL" billion-context-0.1.219-patched.tgz
+          sha256sum billion-context-0.1.219-patched.tgz > billion-context-0.1.219-patched.tgz.sha256
+          cat billion-context-0.1.219-patched.tgz.sha256
+          cat dist/build-info.json
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: billion-context-0.1.219-patched
+          path: |
+            billion-context-0.1.219-patched.tgz
+            billion-context-0.1.219-patched.tgz.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.1' }}
+        run: |
+          cat > release-notes.md << 'EOF'
+          Patched build based on `ranxianglei/billion-context` tag `v0.1.219` (`9c4e7d4b4e6df7272387fee4f18ad6fac55d2c8b`).
+          `package.json` version intentionally remains `0.1.219` for seamless upgrade when upstream publishes `v0.1.220`.
+          Built with `BILI_DATA_CHANNEL=main npm run build`.
+
+          Included fixes (14):
+          - PR #5597: skip `bili:ref-floor` when inverting refs into `byRef` (stops permanent `DIGEST DRIFT` / full re-ingest write amplification)
+          - Issue #6058 tuning: `WAL_CHECKPOINT_EVERY_INGESTS` raised to `100`
+          - PR #8903: read only the 100-byte header in `dbFileIsAlreadyWal`
+          - PR #8116: refuse intra-plan duplicate-identity delta in incremental ingest
+          - PR #8638: skip unchanged `dead_refs` and batch tombstone changes
+          - PR #6986: keep `jsonWriter=off` index builds out of the request path and skip clean `flushSync` rebuilds
+          - PR #8659: set `connection: "close"` for MCP tool forwards
+          - PR #8606: recognize native plain-text compaction summaries
+          - PR #8807: raise `WATCHER_HEARTBEAT_GRACE_MS` to `180_000`
+          - PR #8370: refuse `storage repair` without confirmed SQLite corruption
+          - PR #8683: external-summary over-budget range is not a summarizer outage
+          - PR #7914: include Gemini `thoughtSignature` carriers in kernel turn-integrity anchor
+          - PR #8713: rebase stale folds before Antigravity compact replay
+          - PR #8795: settle Codex idle nudges on completion and allow one OVER-LIMIT first-fold rescue
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" billion-context-0.1.219-patched.tgz billion-context-0.1.219-patched.tgz.sha256 --clobber
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.md --title "$RELEASE_TAG"
+          else
+            gh release create "$RELEASE_TAG" billion-context-0.1.219-patched.tgz billion-context-0.1.219-patched.tgz.sha256 \
+              --target "${{ github.sha }}" \
+              --title "$RELEASE_TAG" \
+              --notes-file release-notes.md \
+              --prerelease
+          fi
