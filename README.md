@@ -1,10 +1,10 @@
 > **Fork 维护说明（`Luck9Star/billion-context` · 分支 `v0.1.219-patched`）**
 >
 > - **上游基线**：[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) tag [`v0.1.219`](https://github.com/ranxianglei/billion-context/releases/tag/v0.1.219)（`9c4e7d4`）；`master` 保留为干净的上游镜像（不提交本地改动，方便随时 `Sync fork`）。
-> - **构建与发布**：精简后的 Public GitHub Action [`.github/workflows/build-patched-release.yml`](./.github/workflows/build-patched-release.yml)（已移除上游 30 个 workflow），固定 `BILI_DATA_CHANNEL=main npm run build` 打包（保留生产数据目录 `~/.local/share/billion-context/sessions`），制品发布至 [GitHub Releases](https://github.com/Luck9Star/billion-context/releases)（当前最新：[`v0.1.219-patched.2`](https://github.com/Luck9Star/billion-context/releases/tag/v0.1.219-patched.2) / `abd5ee5`）。
+> - **构建与发布**：精简后的 Public GitHub Action [`.github/workflows/build-patched-release.yml`](./.github/workflows/build-patched-release.yml)（已移除上游 30 个 workflow），固定 `BILI_DATA_CHANNEL=main npm run build` 打包（保留生产数据目录 `~/.local/share/billion-context/sessions`），制品发布至 [GitHub Releases](https://github.com/Luck9Star/billion-context/releases)（当前最新：[`v0.1.219-patched.3`](https://github.com/Luck9Star/billion-context/releases/tag/v0.1.219-patched.3)）。
 > - **版本号策略**：`package.json` 刻意保持 `0.1.219`，以便上游发布正式版（如 `v0.1.220`）时可直接用 `pi update --all` 无缝覆盖升级。
 
-### 已合入补丁清单（共 15 项）
+### 已合入补丁清单（共 16 项）
 
 | # | 分类 | 上游 PR / Issue | Fork Commit | 解决的问题与核心改动 | 改动范围 | 备注 / 与上游差异 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -24,6 +24,8 @@
 | 14 | Antigravity / Codex | [PR #8713](https://github.com/ranxianglei/billion-context/pull/8713) / [#8711](https://github.com/ranxianglei/billion-context/issues/8711) | [`c170432`](https://github.com/Luck9Star/billion-context/commit/c170432) | Antigravity `<CONTEXT_SUMMARY>` 压缩重放且丢失 >50% 活跃折叠覆盖时，渲染前先 rebase 旧 fold | `src/server/prepare-google.ts`, `src/v1internal.ts` | — |
 | 15 | Antigravity / Codex | [PR #8795](https://github.com/ranxianglei/billion-context/pull/8795) / [#8793](https://github.com/ranxianglei/billion-context/issues/8793) | [`f4b580c`](https://github.com/Luck9Star/billion-context/commit/f4b580c) | Codex idle nudge 仅在回复完成后计数，并允许一次 `OVER-LIMIT` 首折救援 | `src/loop/core.ts`, `src/server.ts`, `src/server/handle.ts`, `src/server/prepare-responses.ts`, `src/server/relay.ts`, `src/session-self-heal.ts` | — |
 
+| 16 | 外部摘要 / Codex | [Issue #8486](https://github.com/ranxianglei/billion-context/issues/8486) | 见 PR | `bili codex`（Responses WebSocket 通道）内 `compress` 时，外部摘要的 `/chat/completions` 请求继承了只认 `POST …/responses` 的 WS transport，被本地守卫拒绝（`Unsupported request in Responses WebSocket transport`，5–16ms 内失败），连续 3 次后触发熔断；修法：摘要 `fetchWithTimeout` 传 `forceDirect=true` 绕开环境 transport，并把该守卫错误加入回执白名单（`t0:error (…)` 不再是黑盒） | `src/external-summary-http.ts`, `src/external-summary.ts`, `tests/issue8486-external-summary-ws-transport.test.ts`（新增 4 项）, `tests/fetch-stub.ts`（新增）, `tests/summary-empty-tool-calls.test.ts` / `tests/wire-contract-go-session.test.ts`（改用 `globalThis.fetch` 桩） | 上游 2026-12-09 已在沙箱确认并修复但尚未推送 PR；上游 `master` 与 `v0.1.219` 均未包含。`preflight.ts` 的旧 `requestSummaryBody` 路径不经过 `fetch-transport` ALS（无 `forceDirect`），未受影响 |
+
 ### 已知未合入项（下次升级重点核对）
 
 - [#8983](https://github.com/ranxianglei/billion-context/issues/8983) / [#8473](https://github.com/ranxianglei/billion-context/issues/8473) / [#8831](https://github.com/ranxianglei/billion-context/issues/8831)：Preflight 约 4 次折叠后死锁、图片 token 低估导致超窗，目前上游无成熟独立修复 PR，遇到单会话卡死可用 `bili sessions rm <uuid>` 恢复。
@@ -36,7 +38,7 @@
 当官方发布新正式版（如 `v0.1.220`）时，先一键核查上述 14 个上游 PR 是否已合并：
 
 ```bash
-for pr in 5597 8903 8116 8638 6986 8370 8683 7665 8659 8606 8807 7914 8713 8795; do
+for pr in 5597 8903 8116 8638 6986 8370 8683 7665 8659 8606 8807 7914 8713 8795; do  # #8486 为 issue，上游修复未开 PR，核对时直接看 src/external-summary-http.ts 是否已传 forceDirect
   gh pr view "$pr" -R ranxianglei/billion-context --json number,state,mergedAt,mergeCommit --jq '"#\(.number) \(.state) merged=\(.mergedAt // "no") \(.mergeCommit.oid[0:9] // "")"'
 done
 ```

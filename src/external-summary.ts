@@ -143,6 +143,7 @@ function summaryErrorDetail(error: unknown): SummaryErrorDetail | undefined {
         "External summary response did not complete",
         "External summary response contains an invalid frame",
         "External summary response contains no summary",
+        "Unsupported request in Responses WebSocket transport",
     ]) {
         if (message.startsWith(prefix)) return { detail: message, warnedByCandidate: false };
     }

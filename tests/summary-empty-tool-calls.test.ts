@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSummaryHttpCandidate } from "../src/external-summary-http.ts";
-import { withFetchTransport } from "../src/fetch-transport.ts";
 import { _liveUpstreamTimersForTest } from "../src/fetch-util.ts";
 
 const text = "Preserved decisions and unfinished objectives.";
@@ -16,9 +15,14 @@ async function summarize(stream: boolean, calls: unknown, finishReason = "stop")
         url: "https://summary.invalid/v1/chat/completions", protocol: "openai", model: "test",
         headers: {}, stream,
     }, 4096);
-    return withFetchTransport(async () => new Response(body, {
+    // #8486: summary egress bypasses the ambient transport (forceDirect), so the
+    // stub must sit on globalThis.fetch — a withFetchTransport stub is now ignored.
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(body, {
         headers: { "content-type": stream ? "text/event-stream" : "application/json" },
-    }), () => candidate.summarize(work, AbortSignal.timeout(4000)));
+    })) as typeof fetch;
+    try { return await candidate.summarize(work, AbortSignal.timeout(4000)); }
+    finally { globalThis.fetch = original; }
 }
 
 for (const stream of [false, true]) {

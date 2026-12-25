@@ -8,7 +8,7 @@ on:
       release_tag:
         description: GitHub Release tag to publish
         required: false
-        default: v0.1.219-patched.2
+        default: v0.1.219-patched.3
 
 permissions:
   contents: write
@@ -51,6 +51,7 @@ jobs:
             tests/issue2612-compaction-draft-tail.test.ts \
             tests/issue3129-v1internal.test.ts \
             tests/issue5589-ref-floor-parity.test.ts \
+            tests/issue8486-external-summary-ws-transport.test.ts \
             tests/issue5677-drift-field-diag.test.ts \
             tests/issue5744-incremental-refs.test.ts \
             tests/issue7871-watchdog-owner-stall-grace.test.ts \
@@ -87,14 +88,14 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.2' }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.3' }}
         run: |
           cat > release-notes.md << 'EOF'
           Patched build based on `ranxianglei/billion-context` tag `v0.1.219` (`9c4e7d4b4e6df7272387fee4f18ad6fac55d2c8b`).
           `package.json` version intentionally remains `0.1.219` for seamless upgrade when upstream publishes `v0.1.220`.
           Built with `BILI_DATA_CHANNEL=main npm run build`.
 
-          Included fixes (15):
+          Included fixes (16):
           - PR #5597: skip `bili:ref-floor` when inverting refs into `byRef` (stops permanent `DIGEST DRIFT` / full re-ingest write amplification)
           - Issue #6058 tuning: `WAL_CHECKPOINT_EVERY_INGESTS` raised to `100`
           - PR #8903: read only the 100-byte header in `dbFileIsAlreadyWal`
@@ -110,6 +111,7 @@ jobs:
           - PR #7914: include Gemini `thoughtSignature` carriers in kernel turn-integrity anchor
           - PR #8713: rebase stale folds before Antigravity compact replay
           - PR #8795: settle Codex idle nudges on completion and allow one OVER-LIMIT first-fold rescue
+          - Issue #8486: external summaries dispatch direct instead of inheriting the Codex Responses-WS transport (fixes `Unsupported request in Responses WebSocket transport` compress failures); receipt names the guard error
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" billion-context-0.1.219-patched.tgz billion-context-0.1.219-patched.tgz.sha256 --clobber
