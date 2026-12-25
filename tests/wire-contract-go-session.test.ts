@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { createCore, defaultConfig, defaultPrompts, type Config, type CoreMessage } from "acp-kernel";
-import { withFetchTransport } from "../src/fetch-transport.js";
+import { stubFetch } from "./fetch-stub.js";
 import { createSummaryHttpCandidate, isOpenCodeGoTarget, type SummaryHttpTarget } from "../src/external-summary-http.js";
 import { ExternalSummaryExecutor, type SummaryWork } from "../src/external-summary.js";
 import { applyConfiguredCompression } from "../src/external-summary-compress.js";
@@ -34,8 +34,8 @@ interface Captured { url: string; headers: Record<string, string> }
 
 /** An in-memory OpenCode Go validation-parity fake: enforces WC-016 exactly like
  *  the real upstream (400 MissingSessionID when x-opencode-session is absent) and
- *  records the headers bili actually sent. Routed in via the fetch-transport seam
- *  so the candidate keeps the real opencode.ai hostname (detection still fires). */
+ *  records the headers bili actually sent. Routed in via a globalThis.fetch stub (#8486: summary egress bypasses the
+ *  ambient fetch transport) so the candidate keeps the real opencode.ai hostname (detection still fires). */
 function goFake(capture: Captured[]): (url: string, options: FetchOptions) => Promise<Response> {
     return async (_url, options) => {
         const headers = Object.fromEntries(new Headers(options.headers ?? {}).entries());
@@ -68,7 +68,7 @@ function goTarget(sessionId?: string): SummaryHttpTarget {
 
 test("WC-016: a Go summary candidate stamps x-opencode-session and bili's own user agent", async () => {
     const capture: Captured[] = [];
-    const result = await withFetchTransport(goFake(capture), () =>
+    const result = await stubFetch(goFake(capture), () =>
         new ExternalSummaryExecutor(1).execute(work, [createSummaryHttpCandidate(goTarget("sess-stable-id"), 4096)], budget));
     assert.equal(result.status, "success");
     if (result.status === "success") assert.equal(result.summary, SUMMARY_TEXT);
@@ -80,7 +80,7 @@ test("WC-016: a Go summary candidate stamps x-opencode-session and bili's own us
 
 test("WC-016 negative control: a Go candidate with no session id fails on the upstream MissingSessionID 400", async () => {
     const capture: Captured[] = [];
-    const result = await withFetchTransport(goFake(capture), () =>
+    const result = await stubFetch(goFake(capture), () =>
         new ExternalSummaryExecutor(1).execute(work, [createSummaryHttpCandidate(goTarget(), 4096)], budget));
     assert.equal(result.status, "failed");
     assert.deepEqual(result.attempts, [{ targetIndex: 0, outcome: "error", detail: "External summary upstream rejected the request with HTTP 400" }]);
@@ -89,7 +89,7 @@ test("WC-016 negative control: a Go candidate with no session id fails on the up
 
 test("WC-016: a non-Go target keeps the existing no-session-header invariant", async () => {
     const capture: Captured[] = [];
-    await withFetchTransport(goFake(capture), () =>
+    await stubFetch(goFake(capture), () =>
         new ExternalSummaryExecutor(1).execute(work, [createSummaryHttpCandidate({ protocol: "responses", url: "http://127.0.0.1:9/summary", model: "m", headers: { authorization: "Bearer k" }, sessionId: "must-not-appear" }, 4096)], budget));
     assert.equal(capture.length, 1);
     assert.equal(capture[0].headers["x-opencode-session"], undefined, "sessionId is ignored off-Go");
@@ -123,7 +123,7 @@ test("WC-016 BOTH modes: the compress-tool lane stamps a stable x-opencode-sessi
     const captureA: Captured[] = [];
     const ctxA = goContext("sess-A");
     const inputA = { content: [{ startId: ref(ctxA, "h1"), endId: ref(ctxA, "h1") }, { startId: ref(ctxA, "h2"), endId: ref(ctxA, "h2") }] };
-    const resultA = await withFetchTransport(goFake(captureA), () => applyConfiguredCompression(inputA, ctxA));
+    const resultA = await stubFetch(goFake(captureA), () => applyConfiguredCompression(inputA, ctxA));
     assert.equal(resultA.outcome, "applied", resultA.text);
     assert.equal(captureA.length, 2, "two ranges -> two outbound Go summary calls");
     for (const c of captureA) assert.equal(c.headers["x-opencode-session"], "sess-A", "every call in the batch carries the SAME session id");
@@ -131,7 +131,7 @@ test("WC-016 BOTH modes: the compress-tool lane stamps a stable x-opencode-sessi
     const captureB: Captured[] = [];
     const ctxB = goContext("sess-B");
     const inputB = { content: [{ startId: ref(ctxB, "h1"), endId: ref(ctxB, "h1") }] };
-    const resultB = await withFetchTransport(goFake(captureB), () => applyConfiguredCompression(inputB, ctxB));
+    const resultB = await stubFetch(goFake(captureB), () => applyConfiguredCompression(inputB, ctxB));
     assert.equal(resultB.outcome, "applied", resultB.text);
     assert.equal(captureB.length, 1);
     assert.equal(captureB[0].headers["x-opencode-session"], "sess-B", "a different session stamps a different id");
@@ -143,7 +143,7 @@ test("WC-016 BOTH modes: the preflight/auto-fold lane stamps the session id on i
     const ctx = goContext("preflight-sess");
     ctx.config.modelContextLimit = 1000;
     ctx.session.stats.lastInputTokens = 10_000;
-    const result = await withFetchTransport(goFake(capture), () =>
+    const result = await stubFetch(goFake(capture), () =>
         preflightCompress({ core: ctx.core, config: ctx.config, session: ctx.session, prompts: defaultPrompts, protocol: "responses", url: "http://127.0.0.1:9/main-must-not-summarize", headers: { authorization: "Bearer wrong-main-key" }, model: "main-model", log: () => {} }, ctx.messages));
     assert.ok(result.compressedRanges > 0, JSON.stringify(result));
     assert.ok(capture.length > 0, "the overflow was folded through the configured Go chain, not the main endpoint");

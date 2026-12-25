@@ -357,9 +357,13 @@ export function createSummaryHttpCandidate(target: SummaryHttpTarget, maxRespons
                 signal.throwIfAborted();
                 let dispatched;
                 try {
+                    // #8486: the summary egress must never inherit the ambient
+                    // transport — inside a Codex Responses-WS turn that is the
+                    // Responses-only WS transport, whose guard rejects any
+                    // /chat/completions candidate before HTTP dispatch.
                     dispatched = await fetchWithTimeout(plan.url, {
                         method: "POST", headers: plan.headers, body, redirect: "manual", dispatcher: proxyDispatcher(plan.proxyUrl),
-                    }, undefined, signal);
+                    }, undefined, signal, true);
                 } catch (error) {
                     // #4833: the signal handed to us is the executor's per-attempt
                     // controller — read its ABORT PROVENANCE instead of assuming every
