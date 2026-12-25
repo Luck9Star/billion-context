@@ -8,7 +8,7 @@ on:
       release_tag:
         description: GitHub Release tag to publish
         required: false
-        default: v0.1.219-patched.3
+        default: v0.1.219-patched.4
 
 permissions:
   contents: write
@@ -37,8 +37,8 @@ jobs:
       - name: Typecheck (kernel + pi-subagents + root)
         run: npm run pretypecheck && npm run typecheck
 
-      - name: Run kernel regression test (#7914)
-        run: node --import tsx --test kernel/tests/issue7913-gemini-thought-signature-turn-integrity.test.ts
+      - name: Run kernel regression test (#7914 + #6888)
+        run: node --import tsx --test kernel/tests/issue7913-gemini-thought-signature-turn-integrity.test.ts kernel/tests/wire-google.test.ts
 
       - name: Run targeted regression tests
         run: |
@@ -56,6 +56,7 @@ jobs:
             tests/issue5744-incremental-refs.test.ts \
             tests/issue7871-watchdog-owner-stall-grace.test.ts \
             tests/issue8657-mcp-tool-connection-close.test.ts \
+            tests/codex-unintercepted-compact-trigger-rebase.test.ts \
             tests/issue8899-wal-header-read.test.ts \
             tests/storage-backend-contract.test.ts \
             tests/storage-backup-repair.test.ts \
@@ -88,14 +89,14 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.3' }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.4' }}
         run: |
           cat > release-notes.md << 'EOF'
           Patched build based on `ranxianglei/billion-context` tag `v0.1.219` (`9c4e7d4b4e6df7272387fee4f18ad6fac55d2c8b`).
           `package.json` version intentionally remains `0.1.219` for seamless upgrade when upstream publishes `v0.1.220`.
           Built with `BILI_DATA_CHANNEL=main npm run build`.
 
-          Included fixes (16):
+          Included fixes (18):
           - PR #5597: skip `bili:ref-floor` when inverting refs into `byRef` (stops permanent `DIGEST DRIFT` / full re-ingest write amplification)
           - Issue #6058 tuning: `WAL_CHECKPOINT_EVERY_INGESTS` raised to `100`
           - PR #8903: read only the 100-byte header in `dbFileIsAlreadyWal`
@@ -112,6 +113,8 @@ jobs:
           - PR #8713: rebase stale folds before Antigravity compact replay
           - PR #8795: settle Codex idle nudges on completion and allow one OVER-LIMIT first-fold rescue
           - Issue #8486: external summaries dispatch direct instead of inheriting the Codex Responses-WS transport (fixes `Unsupported request in Responses WebSocket transport` compress failures); receipt names the guard error
+          - PR #9169: schedule native compaction rebase on un-intercepted Codex `compaction_trigger` passthrough (`resetAfterSuccess: true`)
+          - PR #6888 (kernel change): stamp `skip_thought_signature_validator` on the unsigned leading `functionCall` of rebuilt Google model contents (WC-029)
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" billion-context-0.1.219-patched.tgz billion-context-0.1.219-patched.tgz.sha256 --clobber

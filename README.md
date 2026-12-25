@@ -1,10 +1,10 @@
 > **Fork 维护说明（`Luck9Star/billion-context` · 分支 `v0.1.219-patched`）**
 >
 > - **上游基线**：[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) tag [`v0.1.219`](https://github.com/ranxianglei/billion-context/releases/tag/v0.1.219)（`9c4e7d4`）；`master` 保留为干净的上游镜像（不提交本地改动，方便随时 `Sync fork`）。
-> - **构建与发布**：精简后的 Public GitHub Action [`.github/workflows/build-patched-release.yml`](./.github/workflows/build-patched-release.yml)（已移除上游 30 个 workflow），固定 `BILI_DATA_CHANNEL=main npm run build` 打包（保留生产数据目录 `~/.local/share/billion-context/sessions`），制品发布至 [GitHub Releases](https://github.com/Luck9Star/billion-context/releases)（当前最新：[`v0.1.219-patched.3`](https://github.com/Luck9Star/billion-context/releases/tag/v0.1.219-patched.3)）。
+> - **构建与发布**：精简后的 Public GitHub Action [`.github/workflows/build-patched-release.yml`](./.github/workflows/build-patched-release.yml)（已移除上游 30 个 workflow），固定 `BILI_DATA_CHANNEL=main npm run build` 打包（保留生产数据目录 `~/.local/share/billion-context/sessions`），制品发布至 [GitHub Releases](https://github.com/Luck9Star/billion-context/releases)（当前最新：[`v0.1.219-patched.4`](https://github.com/Luck9Star/billion-context/releases/tag/v0.1.219-patched.4)）。
 > - **版本号策略**：`package.json` 刻意保持 `0.1.219`，以便上游发布正式版（如 `v0.1.220`）时可直接用 `pi update --all` 无缝覆盖升级。
 
-### 已合入补丁清单（共 16 项）
+### 已合入补丁清单（共 18 项）
 
 | # | 分类 | 上游 PR / Issue | Fork Commit | 解决的问题与核心改动 | 改动范围 | 备注 / 与上游差异 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -25,6 +25,8 @@
 | 15 | Antigravity / Codex | [PR #8795](https://github.com/ranxianglei/billion-context/pull/8795) / [#8793](https://github.com/ranxianglei/billion-context/issues/8793) | [`f4b580c`](https://github.com/Luck9Star/billion-context/commit/f4b580c) | Codex idle nudge 仅在回复完成后计数，并允许一次 `OVER-LIMIT` 首折救援 | `src/loop/core.ts`, `src/server.ts`, `src/server/handle.ts`, `src/server/prepare-responses.ts`, `src/server/relay.ts`, `src/session-self-heal.ts` | — |
 
 | 16 | 外部摘要 / Codex | [Issue #8486](https://github.com/ranxianglei/billion-context/issues/8486) | 见 PR | `bili codex`（Responses WebSocket 通道）内 `compress` 时，外部摘要的 `/chat/completions` 请求继承了只认 `POST …/responses` 的 WS transport，被本地守卫拒绝（`Unsupported request in Responses WebSocket transport`，5–16ms 内失败），连续 3 次后触发熔断；修法：摘要 `fetchWithTimeout` 传 `forceDirect=true` 绕开环境 transport，并把该守卫错误加入回执白名单（`t0:error (…)` 不再是黑盒） | `src/external-summary-http.ts`, `src/external-summary.ts`, `tests/issue8486-external-summary-ws-transport.test.ts`（新增 4 项）, `tests/fetch-stub.ts`（新增）, `tests/summary-empty-tool-calls.test.ts` / `tests/wire-contract-go-session.test.ts`（改用 `globalThis.fetch` 桩） | 上游 2026-12-09 已在沙箱确认并修复但尚未推送 PR；上游 `master` 与 `v0.1.219` 均未包含。`preflight.ts` 的旧 `requestSummaryBody` 路径不经过 `fetch-transport` ALS（无 `forceDirect`），未受影响 |
+| 17 | Antigravity / Codex | [PR #9169](https://github.com/ranxianglei/billion-context/pull/9169)（无独立关联 issue，正文引 #332） | [`d0802d2`](https://github.com/Luck9Star/billion-context/commit/d0802d2) | Codex 原生远程压缩 `compaction_trigger` 未被本地拦截（`BILI_CODEX_COMPACT=pass` 或无活跃折叠 / 超阈值）而透传给上游时，此前返回 `prepared: null`，上游 2xx 完成后不会调度 native boundary rebase，旧 fold 与 nudge 状态卡在压缩前；修法：透传分支返回 `resetAfterSuccess: true` 的 `resetPrepared`，复用既有 `relay.ts` 的 `markNativeCompactionBoundary` 链路 | `src/server/handle.ts`, `tests/codex-unintercepted-compact-trigger-rebase.test.ts`（新增） | 只 pick 核心提交 `e1f9c3b0b`，未带入无关 CI 修复 `6b2d3c133` |
+| 18 | Antigravity（**kernel 改动**） | [PR #6888](https://github.com/ranxianglei/billion-context/pull/6888) / [Issue #6887](https://github.com/ranxianglei/billion-context/issues/6887) | [`b346de7`](https://github.com/Luck9Star/billion-context/commit/b346de7) | **kernel 改动**：重建后的 Google model content 首个 `functionCall` 因折叠/保护区边界失去 `thoughtSignature` 时，在 `coreToGoogle` 的 `flushModel` 给首调用盖上官方豁免值 `skip_thought_signature_validator`（已有签名的 part 与兄弟 part 不动，Claude 族目标不动），兜底 agy 工具输出折叠后下一轮 Gemini 400 `missing thought_signature` | `kernel/src/wire/google.ts`, `kernel/tests/wire-google.test.ts`, `tests/wire-contract-fakes.ts`, `tests/wire-contract.test.ts`（新增 `WC-029`） | **kernel 改动**（未修改 `kernel/package.json` 版本号与 lockfile，沿用 fork #7914 先例）；wire-contract 规则编号避让小冲突改为 `WC-029` |
 
 ### 已知未合入项（下次升级重点核对）
 
