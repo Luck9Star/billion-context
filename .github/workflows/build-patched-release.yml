@@ -96,7 +96,7 @@ jobs:
           `package.json` version intentionally remains `0.1.219` for seamless upgrade when upstream publishes `v0.1.220`.
           Built with `BILI_DATA_CHANNEL=main npm run build`.
 
-          Included fixes (18):
+          Included fixes (20):
           - PR #5597: skip `bili:ref-floor` when inverting refs into `byRef` (stops permanent `DIGEST DRIFT` / full re-ingest write amplification)
           - Issue #6058 tuning: `WAL_CHECKPOINT_EVERY_INGESTS` raised to `100`
           - PR #8903: read only the 100-byte header in `dbFileIsAlreadyWal`
@@ -115,6 +115,8 @@ jobs:
           - Issue #8486: external summaries dispatch direct instead of inheriting the Codex Responses-WS transport (fixes `Unsupported request in Responses WebSocket transport` compress failures); receipt names the guard error
           - PR #9169: schedule native compaction rebase on un-intercepted Codex `compaction_trigger` passthrough (`resetAfterSuccess: true`)
           - PR #6888 (kernel change): stamp `skip_thought_signature_validator` on the unsigned leading `functionCall` of rebuilt Google model contents (WC-029)
+          - Issues #9290/#9293 (subset): strip transport `fc_*` ids before the Codex WS continuation proof so a live session sends a delta instead of the full history every turn
+          - `/__bili/memory` now reports `process.heapSizeLimitBytes` (`v8` `heap_size_limit`)
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" billion-context-0.1.219-patched.tgz billion-context-0.1.219-patched.tgz.sha256 --clobber
