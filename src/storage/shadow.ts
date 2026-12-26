@@ -1969,8 +1969,59 @@ function warnTailGaps(id: string, view: { tailGaps?: number }): void {
     }
 }
 
+const RAW_RESPONSES_ITEM_VOLATILE_KEYS = new Set([
+    "internal_chat_message_metadata_passthrough",
+    "metadata",
+]);
+
+function normalizeMessageForShadowDigest(value: unknown): unknown {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const rec = value as Record<string, unknown>;
+    const raw = rec.rawResponsesItem;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return value;
+    const rawObj = raw as Record<string, unknown>;
+    let hasVolatile = false;
+    for (const k of RAW_RESPONSES_ITEM_VOLATILE_KEYS) {
+        if (Object.hasOwn(rawObj, k)) { hasVolatile = true; break; }
+    }
+    if (!hasVolatile) return value;
+    const cleanRaw: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawObj)) {
+        if (!RAW_RESPONSES_ITEM_VOLATILE_KEYS.has(k)) cleanRaw[k] = v;
+    }
+    return { ...rec, rawResponsesItem: cleanRaw };
+}
+
+function normalizeMessagesArrayForShadowDigest(arr: unknown): unknown {
+    if (!Array.isArray(arr)) return arr;
+    let changed = false;
+    const out = arr.map((item) => {
+        const norm = normalizeMessageForShadowDigest(item);
+        if (norm !== item) changed = true;
+        return norm;
+    });
+    return changed ? out : arr;
+}
+
+function normalizeForShadowDigest(view: unknown): unknown {
+    if (!view || typeof view !== "object" || Array.isArray(view)) return view;
+    const rec = view as Record<string, unknown>;
+    if (Object.hasOwn(rec, "rawResponsesItem")) return normalizeMessageForShadowDigest(view);
+    const hasLast = Array.isArray(rec.lastMessages);
+    const hasSnap = Array.isArray(rec.pluginSnapshot);
+    if (!hasLast && !hasSnap) return view;
+    const nextLast = hasLast ? normalizeMessagesArrayForShadowDigest(rec.lastMessages) : rec.lastMessages;
+    const nextSnap = hasSnap ? normalizeMessagesArrayForShadowDigest(rec.pluginSnapshot) : rec.pluginSnapshot;
+    if (nextLast === rec.lastMessages && nextSnap === rec.pluginSnapshot) return view;
+    return {
+        ...rec,
+        ...(hasLast ? { lastMessages: nextLast } : {}),
+        ...(hasSnap ? { pluginSnapshot: nextSnap } : {}),
+    };
+}
+
 function shadowDigest(view: unknown): string {
-    return canonicalDigest(view);
+    return canonicalDigest(normalizeForShadowDigest(view));
 }
 
 interface DriftSlotFingerprint {
@@ -2110,8 +2161,10 @@ class BatchedViewVerification {
             if (want !== undefined && want.digest !== rec.sig.digest) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
-                    const fields = diffFieldNames(expected[wantIndex], rec.raw);
-                    const nestedFields = diffNestedFieldKeys(expected[wantIndex], rec.raw, fields);
+                    const normExpect = normalizeMessageForShadowDigest(expected[wantIndex]);
+                    const normGot = normalizeMessageForShadowDigest(rec.raw);
+                    const fields = diffFieldNames(normExpect, normGot);
+                    const nestedFields = diffNestedFieldKeys(normExpect, normGot, fields);
                     this.tailSlot = fields === undefined
                         ? { index, expect: want.slot, got: rec.sig.slot }
                         : { index, expect: want.slot, got: rec.sig.slot, fields, ...(nestedFields ? { nestedFields } : {}) };
@@ -2174,10 +2227,11 @@ function missingSlot(): DriftSlotFingerprint {
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
-    const json = JSON.stringify(canonicalize(value)) ?? "null";
+    const normalizedValue = normalizeMessageForShadowDigest(value);
+    const json = JSON.stringify(canonicalize(normalizedValue)) ?? "null";
     const normalized = splitMediaContent(json).content;
     const digest = sha256(normalized);
-    const message = value as { id?: unknown; role?: unknown } | null;
+    const message = normalizedValue as { id?: unknown; role?: unknown } | null;
     return {
         digest,
         slot: !message || typeof message !== "object" ? missingSlot() : {
@@ -2245,8 +2299,8 @@ function diffNestedFieldKeys(a: unknown, b: unknown, fields: string[] | undefine
 // short-hash ONLY — never message body text (the log line goes to disk and
 // mirrors publicly).
 export function describeViewDivergence(expectView: unknown, gotView: unknown): DriftDiagnostics {
-    const e = (expectView ?? {}) as Record<string, unknown>;
-    const g = (gotView ?? {}) as Record<string, unknown>;
+    const e = (normalizeForShadowDigest(expectView) ?? {}) as Record<string, unknown>;
+    const g = (normalizeForShadowDigest(gotView) ?? {}) as Record<string, unknown>;
     const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
     const keys: string[] = [];
     for (const k of [...new Set([...Object.keys(e), ...Object.keys(g)])].sort()) {

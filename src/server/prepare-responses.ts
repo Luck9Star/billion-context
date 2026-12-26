@@ -954,12 +954,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const responsesPairOrigin = billingUpstream ?? upstreamOrigin;
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
-    // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
+    // #3397 / #5874 P2-final: skip the duplicate synchronous ingest and markDirty
+    // when the in-request snapshot flush above already persisted this exact revision.
+    const alreadyFlushed = snapFlush?.ok === true && (session.revisionEpoch ?? 0) === (snapFlush.epoch ?? 0);
+    if (!alreadyFlushed) {
+        getStore().ingestRowsNow(session);
+        markDirty(session);
+    }
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
     // can never be attributed to a body that differs by even one byte.

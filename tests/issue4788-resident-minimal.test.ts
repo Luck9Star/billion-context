@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import v8 from "node:v8";
 import { SessionStore } from "../src/persist.ts";
 import {
     cacheBlockContent,
@@ -207,7 +208,8 @@ test("(c) hard cap under sustained activity: boundaries drop, in-flight skips, w
         delete process.env.BILI_SESSION_RESIDENT_HARD_MAX_BYTES;
         try {
             assert.equal(sessionResidentHardMaxBytes(), sessionResidentMaxBytes(), "default = pool soft cap");
-            assert.equal(sessionResidentHardMaxBytes(), 4_294_967_296);
+            const expectedResidentCap = Math.min(4 * 1024 * 1024 * 1024, Math.floor(0.5 * v8.getHeapStatistics().heap_size_limit));
+            assert.equal(sessionResidentHardMaxBytes(), expectedResidentCap);
         } finally {
             process.env.BILI_SESSION_RESIDENT_HARD_MAX_BYTES = saved;
         }

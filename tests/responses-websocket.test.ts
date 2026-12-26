@@ -58,6 +58,58 @@ test("WS history: expand deltas, exact-prefix continuation, and reset after a fo
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "failed", input: [] }), /previous_response_not_found/);
 });
 
+test("WS history: delta ignores per-turn client_metadata and echoed item metadata, falls back on semantic change", () => {
+    const history = new ResponsesWsHistory();
+    const base = {
+        model: "gpt-6.3-astra",
+        reasoning: { effort: "high", summary: "auto" },
+        tool_choice: "auto",
+        tools: [{ type: "function", name: "shell", parameters: {} }],
+        prompt_cache_key: "pck-1",
+        client_metadata: {
+            "x-codex-turn-metadata": JSON.stringify({ turn_id: "turn-1", turn_started_at_unix_ms: 1000 }),
+            ws_request_header_traceparent: "00-aaa-bbb-01",
+            "x-codex-ws-stream-request-start-ms": "1000",
+        },
+        input: [user("old")],
+    };
+    const output = [{
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        status: "completed",
+        metadata: { turn_id: "turn-1" },
+        internal_chat_message_metadata_passthrough: { turn_id: "turn-1", create_time: 1.5, content_token_count: 10 },
+        content: [{ type: "output_text", text: "ok" }],
+    }];
+    history.commit(base, { id: "resp_cm_1", status: "completed", output });
+    const nextMeta = {
+        "x-codex-turn-metadata": JSON.stringify({ turn_id: "turn-2", turn_started_at_unix_ms: 2000 }),
+        ws_request_header_traceparent: "00-ccc-ddd-01",
+        "x-codex-ws-stream-request-start-ms": "2000",
+    };
+    const echoed = {
+        type: "message",
+        role: "assistant",
+        internal_chat_message_metadata_passthrough: { turn_id: "turn-1", create_time: 1.5, content_item_kinds: ["unknown"] },
+        content: [{ type: "output_text", text: "ok" }],
+    };
+    const next = { ...base, client_metadata: nextMeta, input: [user("old"), echoed, user("new")] };
+    const cont = history.continuation(next);
+    assert.equal(cont.previous_response_id, "resp_cm_1");
+    assert.deepEqual(cont.input, [user("new")]);
+    assert.deepEqual(cont.client_metadata, nextMeta, "new client_metadata preserved on delta frame");
+    for (const override of [
+        { model: "gpt-6.3-other" },
+        { reasoning: { effort: "low", summary: "auto" } },
+        { tool_choice: "none" },
+        { tools: [{ type: "function", name: "other", parameters: {} }] },
+    ]) {
+        const changed = { ...next, ...override };
+        assert.deepEqual(history.continuation(changed), changed, `semantic change ${Object.keys(override)[0]} must fall back to full`);
+    }
+});
+
 test("V2 handshake: routes OAuth/API Responses sockets and stamps native identity", async () => {
     const hooks = new Map<string, (event: V2HttpRequestEvent) => void | Promise<void>>();
     const origin = "http://127.0.0.1:8787";
@@ -157,6 +209,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const rows: Array<{ request: Item; full: Item[]; headers: http.IncomingHttpHeaders }> = [];
+    const interrupts: Item[] = [];
     const snapshots = new Map<string, Item[]>();
     let httpRequests = 0;
     let serial = 0;
@@ -167,12 +220,21 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     let disconnect = false;
     let terminalMode: "completed" | "failed" | "incomplete" | "hold" | "disconnect" = "completed";
     let finishHeld: (() => void) | undefined;
+    let lastHeldId: string | undefined;
     let connections = 0;
     const upstream = http.createServer((req, res) => { if (req.method === "POST") httpRequests++; res.writeHead(404).end(); });
     const wss = new WebSocketServer({ server: upstream });
     wss.on("connection", () => { connections++; });
     wss.on("connection", (peer, req) => peer.on("message", raw => {
         const request = JSON.parse(raw.toString()) as Item;
+        if (request.type === "response.interrupt") {
+            interrupts.push(request);
+            const targetId = typeof request.response_id === "string" ? request.response_id : lastHeldId ?? `resp_ws_${serial}`;
+            finishHeld = undefined;
+            peer.send(JSON.stringify({ type: "response.interrupted", response_id: targetId }));
+            peer.send(JSON.stringify({ type: "response.incomplete", response: { id: targetId, object: "response", status: "incomplete", output: [] } }));
+            return;
+        }
         const violations = validateResponsesWsCreate(request);
         if (violations.length) { peer.send(JSON.stringify({ type: "error", status: 400, error: { code: "invalid_request", message: violations.join("; ") } })); return; }
         const delta = request.input as Item[];
@@ -211,7 +273,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
             if (status === "completed") snapshots.set(id, [...full, ...output]);
             send(`response.${status}`, { response: { id, object: "response", status, ...(terminalOutput === "omitted" ? {} : { output: terminalOutput === "full" ? output : terminalOutput === "suffix" ? [item] : prefix }), usage: { input_tokens: 500, output_tokens: 10, total_tokens: 510 } } });
         };
-        if (terminalMode === "hold") finishHeld = finish;
+        if (terminalMode === "hold") { lastHeldId = id; finishHeld = finish; }
         else if (terminalMode === "disconnect") peer.close(1011, "private-upstream-close-reason");
         else finish();
     }));
@@ -250,7 +312,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
             client.send(JSON.stringify({ type: "response.create", model: "gpt-5.2", store: false, input, tools: BILI_ACP_TOOLS_RESPONSES, ...(previous ? { previous_response_id: previous } : {}), ...extra }));
         });
     }
-    return { rows, sid, proxyOrigin, upstreamOrigin, proxy, peer, turn, openPeer,
+    return { rows, interrupts, sid, proxyOrigin, upstreamOrigin, proxy, peer, turn, openPeer,
         logPath: path.join(tmp, "bili.log"),
         connectionCount: () => connections,
         setTerminalMode: (value: typeof terminalMode) => { terminalMode = value; },
@@ -668,6 +730,44 @@ test("Responses WS faults: an overlapping create is rejected without corrupting 
         assert.equal(f.rows[1].full.filter(item => item.call_id === call.call_id).length, 2);
         assert.ok(!JSON.stringify(f.rows[1].full).includes("must not reach upstream"));
         await readLogUntil(f.logPath, [/client rejected reason=response-in-progress/]);
+    } finally { await f.close(); }
+});
+
+test("Responses WS busy frames: forwards response.interrupt, rejects oversized response.create with frame_type", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        f.setToolArguments("{}");
+        f.setTerminalMode("hold");
+        const created = nextEvent(f.peer, "response.created");
+        const delivered = nextEvent(f.peer, "response.function_call_arguments.done");
+        const active = f.turn([user("interruptible turn")]);
+        const respId = ((await created).response as Item).id as string;
+        await delivered;
+
+        // Mid-stream response.interrupt is forwarded upstream without 409; socket stays usable.
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, discard_partial_items: false }));
+        const events = await active;
+        assert.ok(events.some(e => e.type === "response.interrupted" && e.response_id === respId), JSON.stringify(events));
+        assert.ok(events.some(e => e.type === "response.incomplete"), JSON.stringify(events));
+        assert.ok(!events.some(e => e.type === "error" && (e.error as Item | undefined)?.code === "response_in_progress"));
+        assert.equal(f.interrupts.length, 1);
+        assert.equal(f.interrupts[0].response_id, respId);
+
+        // Next turn over the same socket works, and oversized (>64KiB) overlapping response.create is rejected with frame_type logged.
+        const secondDelivered = nextEvent(f.peer, "response.function_call_arguments.done");
+        const second = f.turn([user("after interrupt")]);
+        await secondDelivered;
+        const bigPayload = "x".repeat(70_000);
+        f.peer.send(JSON.stringify({ type: "response.create", input: [user(bigPayload)] }));
+        const secondEvents = await second;
+        const errEv = secondEvents.find(e => e.type === "error");
+        assert.equal((errEv?.error as Item | undefined)?.code, "response_in_progress");
+        assert.equal(f.rows.length, 2);
+        await readLogUntil(f.logPath, [/client rejected reason=response-in-progress frame_type=response\.create/]);
+        f.setTerminalMode("completed");
+        const done = nextEvent(f.peer, "response.completed");
+        f.finishHeld();
+        assert.equal(((await done).response as Item).status, "completed");
     } finally { await f.close(); }
 });
 

@@ -119,6 +119,29 @@ function describeEventType(frame: unknown): string {
     return typeof frame.type === "string" ? frame.type : "<missing type>";
 }
 
+const BUSY_FRAME_PARSE_LIMIT = 65536;
+const BUSY_TYPE_PEEK_BYTES = 1024;
+const FRAME_TYPE_RE = /"type"\s*:\s*"([^"\\]{1,64})"/;
+
+function extractBusyFrameType(data: Buffer, smallText: string | undefined): string {
+    if (smallText !== undefined) {
+        try {
+            return describeEventType(JSON.parse(smallText));
+        } catch {
+            return "<invalid-json>";
+        }
+    }
+    const head = data.subarray(0, BUSY_TYPE_PEEK_BYTES).toString("utf8");
+    const headMatch = FRAME_TYPE_RE.exec(head);
+    if (headMatch) return headMatch[1];
+    if (data.length > BUSY_TYPE_PEEK_BYTES) {
+        const tail = data.subarray(data.length - BUSY_TYPE_PEEK_BYTES).toString("utf8");
+        const tailMatch = FRAME_TYPE_RE.exec(tail);
+        if (tailMatch) return tailMatch[1];
+    }
+    return "<oversized>";
+}
+
 // #2359: Azure OpenAI caps custom request headers on the WS upgrade (documented
 // 10). Bili's forwarded x-bili-* metadata (already consumed at ingress) plus
 // OpenCode's own x-* headers push a typical handshake past it, so the gateway
@@ -176,6 +199,9 @@ function comparable(item: unknown): unknown {
     delete result.status;
     // fc_* id is assigned on the server item; the client echo omits it, so keeping it fails the prefix proof every turn (#9290).
     delete result.id;
+    // Codex drops metadata and rewrites internal_chat_message_metadata_passthrough on echoed items.
+    delete result.metadata;
+    delete result.internal_chat_message_metadata_passthrough;
     if (!result.type && typeof result.role === "string") result.type = "message";
     return result;
 }
@@ -294,7 +320,10 @@ export class ResponsesWsHistory {
         const { input: _input, ...fields } = request;
         const items = request.input;
         const { input: _priorInput, ...priorFields } = prior.request;
-        if (canonical(fields) !== canonical(priorFields)) return request;
+        // client_metadata carries per-turn telemetry (turn_id, timestamps, traceparent); compare semantic fields only.
+        const { client_metadata: _cm, ...semanticFields } = fields;
+        const { client_metadata: _priorCm, ...priorSemanticFields } = priorFields;
+        if (canonical(semanticFields) !== canonical(priorSemanticFields)) return request;
         const baseline = [...prior.request.input, ...prior.output];
         if (items.length <= baseline.length || !baseline.every((item, i) => canonical(comparable(item)) === canonical(comparable(items[i])))) return request;
         return { ...fields, input: items.slice(baseline.length), previous_response_id: prior.id };
@@ -369,6 +398,12 @@ export class ResponsesWsUpstream {
         else if (socket) this.resetHistory(reason);
         else this.history.clear();
         if (socket && socket.readyState < UpstreamWebSocket.CLOSING) socket.close();
+    }
+
+    sendControlFrame(frameText: string): boolean {
+        if (!this.active || !this.socket || this.socket.readyState !== UpstreamWebSocket.OPEN) return false;
+        this.socket.send(frameText);
+        return true;
     }
 
     private async connect(url: string, options: FetchOptions): Promise<InstanceType<typeof UpstreamWebSocket>> {
@@ -792,7 +827,17 @@ export class ResponsesWsSession implements WsBridgeSession {
     onMessage(data: Buffer, binary: boolean): void {
         const peer = this.context.peer;
         if (binary) { peer.close(1003, "Responses requires text frames"); return; }
-        if (this.busy) { this.context.log("warn", "client rejected reason=response-in-progress"); peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409)); return; }
+        if (this.busy) {
+            const frameText = data.length <= BUSY_FRAME_PARSE_LIMIT ? data.toString("utf8") : undefined;
+            const frameType = extractBusyFrameType(data, frameText);
+            if (frameType === "response.interrupt" && frameText !== undefined && this.transport.sendControlFrame(frameText)) {
+                this.context.log("debug", `client control frame forwarded while busy type=${frameType}`);
+                return;
+            }
+            this.context.log("warn", `client rejected reason=response-in-progress frame_type=${frameType}`);
+            peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409));
+            return;
+        }
         // Each admission failure names its own branch on the wire AND in the log:
         // the old shared "invalid_request" / "Invalid or oversized" bucket (#2126)
         // hid whether the client sent an unsupported event, an unsupported

@@ -21,6 +21,7 @@
 // seams keep working unchanged.
 
 import path from "node:path";
+import v8 from "node:v8";
 import { stateDir } from "./paths.js";
 import { loadConfigFile } from "./config.js";
 import { log } from "./logger.js";
@@ -508,9 +509,12 @@ export function sessionWarmMaxBytes(): number {
  *  GiB and ping-ponged against the old budget forever — evicted every inter-request
  *  gap, cold-loaded on every request, which under memory pressure OOM'd the decode
  *  and manufactured the .corrupt-* disk-fill loop.) */
+const SESSION_RESIDENT_MAX_BYTES_CAP = 4 * 1024 * 1024 * 1024;
+
 export function sessionResidentMaxBytes(): number {
     const v = tInt("BILI_SESSION_RESIDENT_MAX_BYTES", loadConfigFile().sessions?.residentMaxBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 4 * 1024 * 1024 * 1024;
+    if (Number.isFinite(v) && v >= 0) return Math.floor(v);
+    return Math.min(SESSION_RESIDENT_MAX_BYTES_CAP, Math.floor(0.5 * v8.getHeapStatistics().heap_size_limit));
 }
 
 /** BILI_SESSION_RESIDENT_HARD_MAX_BYTES > sessions.hardMaxBytes > pool soft cap

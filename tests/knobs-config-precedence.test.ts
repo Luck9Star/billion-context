@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import v8 from "node:v8";
 
 // #2030: knob resolution precedence — env > config file > default.
 // The contract under test:
@@ -372,7 +373,8 @@ test("sessions warm/resident budgets: file tier + env precedence (#2803)", () =>
     // #3050 R3 ②-0: warm set is off by default (lazy first touch) — set warmMax to opt back in
     assert.equal(knobs.sessionWarmMax(), 0);
     assert.equal(knobs.sessionWarmMaxBytes(), 64 * 1024 * 1024);
-    assert.equal(knobs.sessionResidentMaxBytes(), 4 * 1024 * 1024 * 1024);
+    const expectedResidentCap = Math.min(4 * 1024 * 1024 * 1024, Math.floor(0.5 * v8.getHeapStatistics().heap_size_limit));
+    assert.equal(knobs.sessionResidentMaxBytes(), expectedResidentCap);
 
     setConfig({ sessions: { warmMax: 3, warmMaxBytes: 123456, residentMaxBytes: 777 } });
     assert.equal(knobs.sessionWarmMax(), 3);
@@ -389,7 +391,7 @@ test("sessions warm/resident budgets: file tier + env precedence (#2803)", () =>
     setConfig({ sessions: { warmMax: -2, warmMaxBytes: "big", residentMaxBytes: -1 } });
     assert.equal(knobs.sessionWarmMax(), 0);
     assert.equal(knobs.sessionWarmMaxBytes(), 64 * 1024 * 1024);
-    assert.equal(knobs.sessionResidentMaxBytes(), 4 * 1024 * 1024 * 1024);
+    assert.equal(knobs.sessionResidentMaxBytes(), expectedResidentCap);
 
     withEnv({ BILI_SESSION_WARM_MAX: "5", BILI_SESSION_WARM_MAX_BYTES: "999", BILI_SESSION_RESIDENT_MAX_BYTES: "42" }, () => {
         assert.equal(knobs.sessionWarmMax(), 5);
