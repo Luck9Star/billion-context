@@ -5,6 +5,7 @@ import { defaultCountTokens } from "acp-kernel";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, type UpstreamFailureKind } from "./upstream-fail.js";
 import { fetchWithTimeout, isTransientUpstreamError, sleep } from "./fetch-util.js";
 import { extractSummaryFromSse, extractSummaryText, summaryPayload, type PreflightProtocol } from "./preflight.js";
+import { dumpSummaryExchange } from "./error-dump.js";
 import { log as loggerLog } from "./logger.js";
 import { maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { bufferedSseEvents, finalizeSseLineEndings } from "./sse-util.js";
@@ -396,6 +397,7 @@ export function createSummaryHttpCandidate(target: SummaryHttpTarget, maxRespons
                     }
                     const result = parseSummary(plan.protocol, await readResponse(dispatched.response, maxResponseBytes));
                     signal.throwIfAborted();
+                    dumpSummaryExchange(plan.sessionId ?? "unknown", body, result);
                     return result;
                 } finally {
                     dispatched.clearTimer();

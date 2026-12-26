@@ -2571,6 +2571,8 @@ type FileConfig = {
         rawDumpDir?: string;
         dump4xx?: boolean;
         dump4xxMaxBytes?: number;
+        /** Persist every external-summary exchange (request + response) for replay. Plaintext conversation content. */
+        dumpSummary?: boolean;
         renderNone?: boolean;
         /** #3938 decision ②: arm the I1/I2 outbound-invariant judge as an L1
          *  advisory (warn-log violations, never blocks). Default true;

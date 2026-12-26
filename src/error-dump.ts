@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { DUMP_PLAINTEXT_BANNER } from "./dump-banner.js";
 import { dumpsDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
-import { dump4xxEnabled as knobDump4xxEnabled, dump4xxMaxBytes as knobDump4xxMaxBytes } from "./knobs.js";
+import { dump4xxEnabled as knobDump4xxEnabled, dump4xxMaxBytes as knobDump4xxMaxBytes, dumpSummaryEnabled as knobDumpSummaryEnabled } from "./knobs.js";
 import { gcDumpDirIfConfigured } from "./state-gc.js";
 import { safePrefix } from "./text-safe.js";
 
@@ -140,6 +140,26 @@ export function dumpSummaryRejection(status: number, sessionId: string, request:
         const sid = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
         const out = writeIncident(dir, "summary-err", sid, status, `${DUMP_PLAINTEXT_BANNER}\n${JSON.stringify(envelope, null, 2)}`);
         loggerLog("info", `[dump] upstream ${status} rejected summary exchange written to ${out}`);
+        gcDumpDirIfConfigured(dir);
+        return out;
+    } catch (err) {
+        warnDumpFailure(err);
+        return null;
+    }
+}
+
+// Replay record for an ACCEPTED external summary: the exact request bytes
+// bili sent and the reply it kept, so a later "the summary invented X" can be
+// re-dispatched byte-for-byte to the same or another model. Same gate family
+// as dumpSummaryRejection (plaintext conversation content, off by default).
+export function dumpSummaryExchange(sessionId: string, request: string, response: string): string | null {
+    if (!knobDumpSummaryEnabled()) return null;
+    try {
+        const dir = dumpsDir();
+        fs.mkdirSync(dir, { recursive: true });
+        const sid = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const out = writeIncident(dir, "summary-ok", sid, 200, `${DUMP_PLAINTEXT_BANNER}\n${JSON.stringify({ request: JSON.parse(request), response }, null, 2)}`);
+        loggerLog("info", `[dump] summary exchange written to ${out}`);
         gcDumpDirIfConfigured(dir);
         return out;
     } catch (err) {

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, test } from "node:test";
 import { ExternalSummaryExecutor, type SummaryWork } from "../src/external-summary.ts";
 import { createSummaryHttpCandidate, _setSummaryRetryDelayForTest, _summaryRetryDelaysForTest, type SummaryHttpTarget } from "../src/external-summary-http.ts";
 import { _liveUpstreamTimersForTest } from "../src/fetch-util.ts";
 import { setLogCapture } from "../src/logger.ts";
+import { DUMP_PLAINTEXT_BANNER, stripDumpBanner } from "../src/dump-banner.ts";
 import type { PreflightProtocol } from "../src/preflight.ts";
 
 process.env.NODE_ENV = "test";
@@ -445,4 +449,61 @@ test("external summary HTTP batch: a shared deadline aborts a real stalled respo
         assert.deepEqual(result.results.map((range) => range.status), ["success", "deadline"]);
     });
     assert.equal(calls, 2);
+});
+
+test("BILI_DUMP_SUMMARY persists the accepted summary exchange (request + kept reply); off by default", async () => {
+    const savedGate = process.env.BILI_DUMP_SUMMARY;
+    const savedDir = process.env.ACP_DUMP_DIR;
+    const savedStateHome = process.env.XDG_STATE_HOME;
+    const savedConfigFile = process.env.BILI_CONFIG_FILE;
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bili-summary-ok-dump-"));
+    const configPath = path.join(tmpRoot, "billion-context.json");
+    const dumpDir = path.join(tmpRoot, "state", "billion-context", "dumps");
+    process.env.XDG_STATE_HOME = path.join(tmpRoot, "state");
+    process.env.BILI_CONFIG_FILE = configPath;
+    delete process.env.ACP_DUMP_DIR;
+    delete process.env.BILI_DUMP_SUMMARY;
+    const run = async (sessionId?: string) => {
+        await upstream((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(completion("openai"))); }, async (url) => {
+            const candidate = createSummaryHttpCandidate({ ...target(url, "openai"), ...(sessionId ? { sessionId } : {}) }, 4096);
+            const result = await new ExternalSummaryExecutor(1).execute(work, [candidate], budget);
+            assert.equal(result.status, "success");
+        });
+    };
+    try {
+        await run("ses_dump-me");
+        assert.equal(fs.existsSync(dumpDir), false, "gate off: nothing is written");
+
+        process.env.BILI_DUMP_SUMMARY = "1";
+        await run("ses_dump-me");
+        const envFiles = fs.readdirSync(dumpDir).filter((f) => /^summary-ok-\d+-ses_dump-me-200\.json$/.test(f));
+        assert.equal(envFiles.length, 1, `expected one summary-ok dump, dir has: ${JSON.stringify(fs.readdirSync(dumpDir))}`);
+        const text = fs.readFileSync(path.join(dumpDir, envFiles[0]!), "utf8");
+        assert.ok(text.startsWith(`${DUMP_PLAINTEXT_BANNER}\n`), "#4482: plaintext warning banner must lead the dump");
+        const parsed = JSON.parse(stripDumpBanner(text)) as { request: { model: string; messages: { role: string; content: unknown }[] }; response: string };
+        assert.equal(parsed.request.model, "external-test-model", "dump must carry the exact request body (model for replay)");
+        assert.ok(JSON.stringify(parsed.request.messages).includes("Prior evidence and decisions"), "dump must carry the content that was summarized");
+        assert.equal(parsed.response, summary, "dump must carry the reply that was kept");
+
+        delete process.env.BILI_DUMP_SUMMARY;
+        fs.writeFileSync(configPath, JSON.stringify({ diagnostics: { dumpSummary: true } }));
+        await run("ses_cfg-me");
+        const cfgFiles = fs.readdirSync(dumpDir).filter((f) => /^summary-ok-\d+-ses_cfg-me-200\.json$/.test(f));
+        assert.equal(cfgFiles.length, 1, `expected one config-enabled summary-ok dump, dir has: ${JSON.stringify(fs.readdirSync(dumpDir))}`);
+
+        process.env.BILI_DUMP_SUMMARY = "0";
+        await run("ses_override-off");
+        const overrideFiles = fs.readdirSync(dumpDir).filter((f) => /ses_override-off/.test(f));
+        assert.deepEqual(overrideFiles, [], "BILI_DUMP_SUMMARY=0 must override diagnostics.dumpSummary=true");
+    } finally {
+        if (savedGate === undefined) delete process.env.BILI_DUMP_SUMMARY;
+        else process.env.BILI_DUMP_SUMMARY = savedGate;
+        if (savedDir === undefined) delete process.env.ACP_DUMP_DIR;
+        else process.env.ACP_DUMP_DIR = savedDir;
+        if (savedStateHome === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = savedStateHome;
+        if (savedConfigFile === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = savedConfigFile;
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
 });

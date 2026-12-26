@@ -809,6 +809,13 @@ export function dump4xxEnabled(): boolean {
     return fileDiag().dump4xx === true;
 }
 
+/** BILI_DUMP_SUMMARY > diagnostics.dumpSummary > false. */
+export function dumpSummaryEnabled(): boolean {
+    const envRaw = process.env.BILI_DUMP_SUMMARY;
+    if (envRaw !== undefined) return envRaw === "1";
+    return fileDiag().dumpSummary === true;
+}
+
 /** ACP_DEBUG > debug > false — the existing global verbose-debug switch,
  *  resolved EXACTLY like Options.debug (src/config.ts): same expression, so
  *  the two surfaces can never disagree on any input. Reused by the

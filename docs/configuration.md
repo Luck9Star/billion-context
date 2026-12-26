@@ -263,6 +263,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `diagnostics.dumpReq` | boolean | true | ACP_DUMP_REQ | Log outgoing upstream request metadata per call; with dumpBody on, also gates the plaintext body dumps (scrub before sharing, #4482). |
 | `diagnostics.rawDumpDir` | string | <state dir>/raw | ACP_RAW_DUMP_DIR | Directory for raw wire dumps. |
 | `diagnostics.dump4xx` | boolean | false | BILI_DUMP_4XX | Persist upstream 4xx responses to disk for post-mortem inspection. Bodies are PLAINTEXT and may contain credentials — scrub before sharing (#4482). |
+| `diagnostics.dumpSummary` | boolean | false | BILI_DUMP_SUMMARY | Persist every ACCEPTED external-summary exchange (request + response) under `<state dir>/dumps/summary-ok-*.json` for byte-exact replay. Plaintext conversation content — scrub before sharing. |
 | `diagnostics.dump4xxMaxBytes` | number | 2097152 (floor 1024) | BILI_DUMP_4XX_MAX_BYTES | Size cap for a single 4xx dump file. |
 | `diagnostics.maxTotalBytes` | number | unset (off) | BILI_DUMP_MAX_TOTAL_BYTES | Total-size cap for debug dump dirs (dumps/, raw/, SSE dump dir); oldest files deleted first when exceeded (floor 1 MiB). The byte cap stays opt-in — the 3-day age cap below covers routine growth (measured ~63 GB/day under active capture, #2412). |
 | `diagnostics.maxAgeDays` | number | 3 | BILI_DUMP_MAX_AGE_DAYS | Age cap in days for debug dump dirs; files older than this are deleted (floor 1 h). **On by default at 3 days** (#2412 — the write-only dirs have no other rotation and can fill a disk in days); a one-shot startup sweep reaps stale dumps even while capture is toggled off. Set `0` (or a negative value) in the config file or env to opt out entirely. |
@@ -2020,6 +2021,7 @@ File keys resolve only when the matching env var is unset. Defaults in parenthes
 | `BILI_DSH_AUTHORED_COMPACTION` | `dsh.authoredCompaction` | true (on, #3901 flip) |
 | `BILI_DSH_CONTEXT_TAB` | `dsh.contextTab` | true |
 | `BILI_DUMP_4XX` | `diagnostics.dump4xx` | false |
+| `BILI_DUMP_SUMMARY` | `diagnostics.dumpSummary` | false |
 | `BILI_DUMP_4XX_MAX_BYTES` | `diagnostics.dump4xxMaxBytes` | 2097152 (floor 1024) |
 | `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | 3 |
 | `BILI_DUMP_MAX_TOTAL_BYTES` | `diagnostics.maxTotalBytes` | unset (off) |
