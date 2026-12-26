@@ -25,9 +25,9 @@ function rmBestEffort(p: string): void {
 
 let records = 0;
 const originalRecord = UnifiedShadow.prototype.record;
-UnifiedShadow.prototype.record = function (this: UnifiedShadow, ...args: Parameters<UnifiedShadow["record"]>): void {
+UnifiedShadow.prototype.record = function (this: UnifiedShadow, ...args: Parameters<UnifiedShadow["record"]>): boolean {
     records++;
-    originalRecord.apply(this, args);
+    return originalRecord.apply(this, args);
 };
 
 test("jsonWriter=off: flushSync of a session whose index copy already covers its revision does not rebuild it", async () => {

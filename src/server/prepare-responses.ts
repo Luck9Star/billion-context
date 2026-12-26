@@ -204,9 +204,9 @@ export async function prepareResponses(
         resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker";
     const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
 
-    // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
-    // read at end-of-prepare to decide whether the debounce still needs a shot).
+    // #5874 P2-final: flushOrSkip verdict captured after processTurn.
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let flushSnapshot: { title: string | undefined; metaFp: string | null; activeBlocks: number; deadRefs: number } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
@@ -531,6 +531,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
         snapFlush = await SessionStore.flushOrSkip(session);
+        const safeMetaFp = (m: unknown): string | null => { try { return JSON.stringify(m); } catch { return null; } };
+        flushSnapshot = {
+            title: session.meta.title,
+            metaFp: safeMetaFp(session.metadata),
+            activeBlocks: session.state.blocks.filter((b) => b.active).length,
+            deadRefs: session.state.deadRefs?.length ?? 0,
+        };
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -562,7 +569,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         session.stats.contextTokensSource = tokenCountSource;
         if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
             const t = deriveTitle(msgs);
-            if (t) session.meta.title = t;
+            if (t && t !== session.meta.title) {
+                session.meta.title = t;
+                markDirty(session);
+            }
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderTags));
         // #2155: a self-heal-suppressed session stops nagging. #3004: the decide
@@ -955,8 +965,21 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
     // #3397 / #5874 P2-final: skip the duplicate synchronous ingest and markDirty
-    // when the in-request snapshot flush above already persisted this exact revision.
-    const alreadyFlushed = snapFlush?.ok === true && (session.revisionEpoch ?? 0) === (snapFlush.epoch ?? 0);
+    // only when the in-request snapshot flush genuinely landed in unified storage
+    // and neither revisionEpoch nor persisted fields mutated afterwards.
+    const curMetaFp = flushSnapshot ? (() => { try { return JSON.stringify(session.metadata); } catch { return null; } })() : null;
+    const postFlushMutated =
+        flushSnapshot === undefined ||
+        session.meta.title !== flushSnapshot.title ||
+        flushSnapshot.metaFp === null ||
+        curMetaFp === null ||
+        curMetaFp !== flushSnapshot.metaFp ||
+        session.state.blocks.filter((b) => b.active).length !== flushSnapshot.activeBlocks ||
+        (session.state.deadRefs?.length ?? 0) !== flushSnapshot.deadRefs;
+    const alreadyFlushed =
+        snapFlush?.ok === true &&
+        (session.revisionEpoch ?? 0) === (snapFlush.epoch ?? 0) &&
+        !postFlushMutated;
     if (!alreadyFlushed) {
         getStore().ingestRowsNow(session);
         markDirty(session);

@@ -742,6 +742,9 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // byte-verbatim, no strip pass.
                         yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                     }
+                } else if (type === "response.interrupt.accepted" || type === "response.interrupt.rejected") {
+                    // Forward interrupt acknowledgements on every round, including after terminal events.
+                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
                 } else {
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }

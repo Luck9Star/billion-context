@@ -180,3 +180,53 @@ export function canonicalDigest(value: unknown): string {
     hash.update(pending, "utf8");
     return hash.digest("hex");
 }
+
+const ITEM_METADATA_VOLATILE_KEYS = new Set(["turn_id"]);
+const ITEM_PASSTHROUGH_VOLATILE_KEYS = new Set([
+    "turn_id",
+    "create_time",
+    "content_token_count",
+    "content_item_kinds",
+]);
+
+function stripKeysIfPlainObject(value: unknown, keys: ReadonlySet<string>): { changed: boolean; value: unknown; empty: boolean } {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return { changed: false, value, empty: false };
+    }
+    const obj = value as Record<string, unknown>;
+    let changed = false;
+    for (const k of keys) {
+        if (Object.hasOwn(obj, k)) { changed = true; break; }
+    }
+    if (!changed) return { changed: false, value, empty: false };
+    const out: Record<string, unknown> = {};
+    let kept = 0;
+    for (const [k, v] of Object.entries(obj)) {
+        if (!keys.has(k)) {
+            out[k] = v;
+            kept++;
+        }
+    }
+    return { changed: true, value: out, empty: kept === 0 };
+}
+
+/** Shared exact normalizer for Codex volatile bookkeeping inside Responses items
+ *  (used by both WS continuation comparison and unified shadow verification).
+ *  Preserves executed_tool_calls (incl. tool_result_metadata) and every unknown key. */
+export function normalizeResponsesItemVolatileMetadata(item: unknown): unknown {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const obj = item as Record<string, unknown>;
+    const meta = stripKeysIfPlainObject(obj.metadata, ITEM_METADATA_VOLATILE_KEYS);
+    const pass = stripKeysIfPlainObject(obj.internal_chat_message_metadata_passthrough, ITEM_PASSTHROUGH_VOLATILE_KEYS);
+    if (!meta.changed && !pass.changed) return item;
+    const out: Record<string, unknown> = { ...obj };
+    if (meta.changed) {
+        if (meta.empty) delete out.metadata;
+        else out.metadata = meta.value;
+    }
+    if (pass.changed) {
+        if (pass.empty) delete out.internal_chat_message_metadata_passthrough;
+        else out.internal_chat_message_metadata_passthrough = pass.value;
+    }
+    return out;
+}

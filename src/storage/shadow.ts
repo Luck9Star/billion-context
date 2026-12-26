@@ -41,7 +41,7 @@ import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
-import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
+import { canonicalDigest, canonicalize, normalizeResponsesItemVolatileMetadata, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
@@ -663,12 +663,12 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): boolean {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
             this.enqueueAsyncRecord(record, rawTail, liveCcr);
-            return;
+            return true;
         }
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
@@ -676,7 +676,7 @@ export class UnifiedShadow {
         let sessionId: string | undefined;
         try {
             const loaded = this.legacyLoad(record);
-            if (!loaded) return;
+            if (!loaded) return false;
             sessionId = loaded.id;
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
@@ -882,8 +882,10 @@ export class UnifiedShadow {
                 }
             }
             this.consecutiveFailures = 0;
+            return true;
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
+            return false;
         }
     }
 
@@ -1969,26 +1971,13 @@ function warnTailGaps(id: string, view: { tailGaps?: number }): void {
     }
 }
 
-const RAW_RESPONSES_ITEM_VOLATILE_KEYS = new Set([
-    "internal_chat_message_metadata_passthrough",
-    "metadata",
-]);
-
 function normalizeMessageForShadowDigest(value: unknown): unknown {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
     const rec = value as Record<string, unknown>;
     const raw = rec.rawResponsesItem;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return value;
-    const rawObj = raw as Record<string, unknown>;
-    let hasVolatile = false;
-    for (const k of RAW_RESPONSES_ITEM_VOLATILE_KEYS) {
-        if (Object.hasOwn(rawObj, k)) { hasVolatile = true; break; }
-    }
-    if (!hasVolatile) return value;
-    const cleanRaw: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rawObj)) {
-        if (!RAW_RESPONSES_ITEM_VOLATILE_KEYS.has(k)) cleanRaw[k] = v;
-    }
+    const cleanRaw = normalizeResponsesItemVolatileMetadata(raw);
+    if (cleanRaw === raw) return value;
     return { ...rec, rawResponsesItem: cleanRaw };
 }
 

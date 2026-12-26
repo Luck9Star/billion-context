@@ -7,6 +7,7 @@ import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
 import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
+import { normalizeResponsesItemVolatileMetadata } from "./storage/canonical.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { withFetchTransport } from "./fetch-transport.js";
@@ -120,8 +121,89 @@ function describeEventType(frame: unknown): string {
 }
 
 const BUSY_FRAME_PARSE_LIMIT = 65536;
-const BUSY_TYPE_PEEK_BYTES = 1024;
-const FRAME_TYPE_RE = /"type"\s*:\s*"([^"\\]{1,64})"/;
+const BUSY_TYPE_PEEK_BYTES = 4096;
+
+/** Scan only top-level JSON object keys (depth === 1) within a bounded prefix so
+ *  nested {"type":"message"} entries inside input can never masquerade as the
+ *  envelope's frame type when the real "type" sits past the prefix. */
+function peekTopLevelFrameType(head: string): string {
+    let i = 0;
+    const n = head.length;
+    const skipWs = (): void => { while (i < n && head.charCodeAt(i) <= 32) i++; };
+    const readString = (): string | undefined => {
+        if (i >= n || head[i] !== '"') return undefined;
+        i++;
+        let out = "";
+        while (i < n) {
+            const ch = head[i++];
+            if (ch === '"') return out;
+            if (ch === "\\") {
+                if (i >= n) return undefined;
+                const esc = head[i++];
+                if (esc === "u") {
+                    if (i + 4 > n) return undefined;
+                    const code = Number.parseInt(head.slice(i, i + 4), 16);
+                    if (!Number.isFinite(code)) return undefined;
+                    out += String.fromCharCode(code);
+                    i += 4;
+                } else {
+                    out += esc;
+                }
+            } else {
+                out += ch;
+            }
+        }
+        return undefined;
+    };
+    const skipValue = (): boolean => {
+        skipWs();
+        if (i >= n) return false;
+        const ch = head[i];
+        if (ch === '"') return readString() !== undefined;
+        if (ch === "{" || ch === "[") {
+            let depth = 0;
+            while (i < n) {
+                const c = head[i++];
+                if (c === '"') {
+                    i--;
+                    if (readString() === undefined) return false;
+                } else if (c === "{" || c === "[") {
+                    depth++;
+                } else if (c === "}" || c === "]") {
+                    depth--;
+                    if (depth === 0) return true;
+                }
+            }
+            return false;
+        }
+        while (i < n) {
+            const c = head[i];
+            if (c === "," || c === "}" || c === "]" || head.charCodeAt(i) <= 32) return true;
+            i++;
+        }
+        return false;
+    };
+    skipWs();
+    if (i >= n || head[i++] !== "{") return "unknown";
+    for (;;) {
+        skipWs();
+        if (i >= n || head[i] === "}") return "unknown";
+        const key = readString();
+        if (key === undefined) return "unknown";
+        skipWs();
+        if (i >= n || head[i++] !== ":") return "unknown";
+        if (key === "type") {
+            skipWs();
+            const val = readString();
+            return val !== undefined ? val : "unknown";
+        }
+        if (!skipValue()) return "unknown";
+        skipWs();
+        if (i >= n) return "unknown";
+        if (head[i] === ",") { i++; continue; }
+        return "unknown";
+    }
+}
 
 function extractBusyFrameType(data: Buffer, smallText: string | undefined): string {
     if (smallText !== undefined) {
@@ -131,15 +213,14 @@ function extractBusyFrameType(data: Buffer, smallText: string | undefined): stri
             return "<invalid-json>";
         }
     }
-    const head = data.subarray(0, BUSY_TYPE_PEEK_BYTES).toString("utf8");
-    const headMatch = FRAME_TYPE_RE.exec(head);
-    if (headMatch) return headMatch[1];
-    if (data.length > BUSY_TYPE_PEEK_BYTES) {
-        const tail = data.subarray(data.length - BUSY_TYPE_PEEK_BYTES).toString("utf8");
-        const tailMatch = FRAME_TYPE_RE.exec(tail);
-        if (tailMatch) return tailMatch[1];
-    }
-    return "<oversized>";
+    return peekTopLevelFrameType(data.subarray(0, BUSY_TYPE_PEEK_BYTES).toString("utf8"));
+}
+
+const DEFAULT_INTERRUPT_ACK_TIMEOUT_MS = 2000;
+let interruptAckTimeoutMsForTest: number | undefined;
+
+export function _setWsInterruptAckTimeoutForTest(ms: number | undefined): void {
+    interruptAckTimeoutMsForTest = ms;
 }
 
 // #2359: Azure OpenAI caps custom request headers on the WS upgrade (documented
@@ -194,14 +275,12 @@ function canonical(value: unknown): string {
 }
 
 function comparable(item: unknown): unknown {
-    if (!object(item)) return item;
-    const result = { ...item };
+    const normalized = normalizeResponsesItemVolatileMetadata(item);
+    if (!object(normalized)) return normalized;
+    const result = { ...normalized };
     delete result.status;
     // fc_* id is assigned on the server item; the client echo omits it, so keeping it fails the prefix proof every turn (#9290).
     delete result.id;
-    // Codex drops metadata and rewrites internal_chat_message_metadata_passthrough on echoed items.
-    delete result.metadata;
-    delete result.internal_chat_message_metadata_passthrough;
     if (!result.type && typeof result.role === "string") result.type = "message";
     return result;
 }
@@ -375,13 +454,21 @@ function cacheDiagnosticHash(text: string): string {
     return createHash("sha256").update(text).digest("hex");
 }
 
+interface ActiveExchange {
+    responseId?: string;
+    interrupt?: { responseId: string; settled: boolean; outcome?: "accepted" | "rejected"; timer?: ReturnType<typeof setTimeout> };
+    terminalPending?: { type: string; completed?: JsonObject };
+    finishTerminal: (reasonOverride?: string) => void;
+    fail: (error: Error, reason?: string) => void;
+}
+
 export class ResponsesWsUpstream {
     private socket?: InstanceType<typeof UpstreamWebSocket>;
     private connectionGeneration = 0;
     private sendSequence = 0;
     private key?: string;
     private history = new ResponsesWsHistory();
-    private active?: { fail: (error: Error, reason?: string) => void };
+    private active?: ActiveExchange;
 
     constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {}
 
@@ -400,10 +487,23 @@ export class ResponsesWsUpstream {
         if (socket && socket.readyState < UpstreamWebSocket.CLOSING) socket.close();
     }
 
-    sendControlFrame(frameText: string): boolean {
-        if (!this.active || !this.socket || this.socket.readyState !== UpstreamWebSocket.OPEN) return false;
+    sendInterrupt(responseId: string, frameText: string): { ok: true } | { ok: false; reason: string } {
+        const active = this.active;
+        if (!active || !this.socket || this.socket.readyState !== UpstreamWebSocket.OPEN) {
+            return { ok: false, reason: "no-active-upstream-ws" };
+        }
+        if (!active.responseId) {
+            return { ok: false, reason: "response-not-created" };
+        }
+        if (active.responseId !== responseId) {
+            return { ok: false, reason: "response-id-mismatch" };
+        }
+        if (active.interrupt) {
+            return { ok: false, reason: "interrupt-already-pending" };
+        }
+        active.interrupt = { responseId, settled: false };
         this.socket.send(frameText);
-        return true;
+        return { ok: true };
     }
 
     private async connect(url: string, options: FetchOptions): Promise<InstanceType<typeof UpstreamWebSocket>> {
@@ -557,11 +657,30 @@ export class ResponsesWsUpstream {
             let retained = 0;
             const clean = (): void => {
                 ended = true;
+                clearTimeout(activeExchange.interrupt?.timer);
                 socket.removeEventListener("message", message);
                 socket.removeEventListener("error", failed);
                 socket.removeEventListener("close", failed);
                 options.signal?.removeEventListener("abort", aborted);
                 this.active = undefined;
+            };
+            const finishTerminal = (reasonOverride?: string): void => {
+                if (ended) return;
+                const pending = activeExchange.terminalPending;
+                activeExchange.terminalPending = undefined;
+                const termType = pending?.type ?? "";
+                const termCompleted = pending?.completed;
+                const outcome = activeExchange.interrupt?.outcome;
+                clean();
+                if (reasonOverride) {
+                    this.resetHistory(reasonOverride);
+                } else if (termCompleted && (outcome === "rejected" || termType === "response.completed")) {
+                    this.history.clear();
+                    this.history.commit(body, termCompleted);
+                } else {
+                    this.resetHistory(termType || "interrupt");
+                }
+                controller?.close();
             };
             const fail = (error: Error, reason = "transport-close"): void => {
                 if (ended) return;
@@ -607,6 +726,9 @@ export class ResponsesWsUpstream {
                         return;
                     }
                     if (!object(frame) || typeof frame.type !== "string") throw new Error("Invalid Responses WebSocket event");
+                    if ((frame.type === "response.created" || (frame.type === "response.in_progress" && !activeExchange.responseId)) && object(frame.response) && typeof frame.response.id === "string" && frame.response.id.length > 0) {
+                        activeExchange.responseId = frame.response.id;
+                    }
                     receivedEvents++;
                     if (["response.completed", "response.failed", "response.incomplete", "error"].includes(frame.type)) {
                         const response = object(frame.response) ? frame.response : {};
@@ -670,19 +792,45 @@ export class ResponsesWsUpstream {
                     retained = desired > 0 ? this.requestBytes - desired : retained + Buffer.byteLength(block);
                     controller?.enqueue(encoder.encode(block));
                     if (retained > 2 * this.requestBytes) throw new Error("Responses WebSocket upstream buffer limit exceeded");
+                    if (frame.type === "response.interrupt.accepted" || frame.type === "response.interrupt.rejected") {
+                        const pendingInt = activeExchange.interrupt;
+                        const ackId = typeof frame.response_id === "string" ? frame.response_id : undefined;
+                        if (pendingInt && !pendingInt.settled && (ackId === undefined || ackId === pendingInt.responseId)) {
+                            pendingInt.settled = true;
+                            pendingInt.outcome = frame.type === "response.interrupt.accepted" ? "accepted" : "rejected";
+                            clearTimeout(pendingInt.timer);
+                            pendingInt.timer = undefined;
+                            if (activeExchange.terminalPending) finishTerminal();
+                        }
+                        return;
+                    }
                     if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete" || frame.type === "error") {
-                        clean();
-                        if (completed) this.history.clear();
-                        else this.resetHistory(String(frame.type));
-                        this.history.commit(body, completed);
-                        controller?.close();
+                        if (frame.type === "error" && activeExchange.terminalPending) {
+                            finishTerminal("upstream-error");
+                            return;
+                        }
+                        if (activeExchange.interrupt && !activeExchange.interrupt.settled && frame.type !== "error") {
+                            activeExchange.terminalPending = { type: String(frame.type), completed };
+                            const timeoutMs = interruptAckTimeoutMsForTest ?? DEFAULT_INTERRUPT_ACK_TIMEOUT_MS;
+                            const intResponseId = activeExchange.interrupt.responseId;
+                            activeExchange.interrupt.timer = setTimeout(() => {
+                                if (ended || !activeExchange.interrupt || activeExchange.interrupt.settled) return;
+                                activeExchange.interrupt.settled = true;
+                                this.log("warn", `upstream interrupt ack timed out response_id=${intResponseId}`);
+                                finishTerminal("interrupt-ack-timeout");
+                            }, timeoutMs);
+                            return;
+                        }
+                        activeExchange.terminalPending = { type: String(frame.type), completed };
+                        finishTerminal();
                     }
                 } catch (error) {
                     fail(error instanceof Error ? error : new Error("Invalid Responses WebSocket event"), "invalid-event");
                     this.close("invalid-event");
                 }
             };
-            this.active = { fail };
+            const activeExchange: ActiveExchange = { fail, finishTerminal };
+            this.active = activeExchange;
             socket.addEventListener("message", message);
             socket.addEventListener("error", failed);
             socket.addEventListener("close", failed);
@@ -795,6 +943,7 @@ class ResponsesWsResponse extends http.ServerResponse {
                         : { code: "incomplete_response", message: "Responses exchange ended without a terminal event" };
                 this.peer.send(JSON.stringify({ ...details, error, type: "error", status }));
             }
+            this.terminal = true;
         }
         this.ended = true;
         this.emit("finish");
@@ -818,10 +967,25 @@ export class ResponsesWsSession implements WsBridgeSession {
     private readonly budget = limitsReceiveBytes();
     private active?: ResponsesWsResponse;
     private busy = false;
+    private probeTerminal = false;
+    private queuedNext?: Buffer;
 
     constructor(private readonly context: WsBridgeContext) {
         this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
         context.log("info", "Responses socket connected (ACP request pipeline)");
+    }
+
+    private isPostTerminal(): boolean {
+        return this.active !== undefined ? this.active.terminal : this.probeTerminal;
+    }
+
+    private drainQueuedNext(): void {
+        const queued = this.queuedNext;
+        this.queuedNext = undefined;
+        if (!queued || this.context.peer.readyState !== WebSocket.OPEN) return;
+        queueMicrotask(() => {
+            if (this.context.peer.readyState === WebSocket.OPEN) this.onMessage(queued, false);
+        });
     }
 
     onMessage(data: Buffer, binary: boolean): void {
@@ -830,8 +994,35 @@ export class ResponsesWsSession implements WsBridgeSession {
         if (this.busy) {
             const frameText = data.length <= BUSY_FRAME_PARSE_LIMIT ? data.toString("utf8") : undefined;
             const frameType = extractBusyFrameType(data, frameText);
-            if (frameType === "response.interrupt" && frameText !== undefined && this.transport.sendControlFrame(frameText)) {
-                this.context.log("debug", `client control frame forwarded while busy type=${frameType}`);
+            if (frameType === "response.interrupt" && frameText !== undefined) {
+                let responseId = "";
+                try {
+                    const parsedInt: unknown = JSON.parse(frameText);
+                    if (object(parsedInt) && typeof parsedInt.response_id === "string" && parsedInt.response_id.length > 0) {
+                        responseId = parsedInt.response_id;
+                    }
+                } catch {
+                    responseId = "";
+                }
+                if (!responseId) {
+                    this.context.log("warn", "client rejected reason=invalid_request detail=response.interrupt requires a string response_id");
+                    peer.send(errorFrame("invalid_request", "response.interrupt requires a string response_id", 400));
+                    return;
+                }
+                const sent = this.transport.sendInterrupt(responseId, frameText);
+                if (sent.ok) {
+                    this.context.log("debug", `client control frame forwarded while busy type=${frameType} response_id=${responseId}`);
+                    return;
+                }
+                this.context.log("warn", `client interrupt rejected reason=${sent.reason} response_id=${responseId}`);
+                if (peer.readyState === WebSocket.OPEN) {
+                    peer.send(JSON.stringify({ type: "response.interrupt.rejected", response_id: responseId }));
+                }
+                return;
+            }
+            if (this.isPostTerminal() && this.queuedNext === undefined) {
+                this.queuedNext = Buffer.from(data);
+                this.context.log("debug", `client frame queued while active turn finalizes frame_type=${frameType}`);
                 return;
             }
             this.context.log("warn", `client rejected reason=response-in-progress frame_type=${frameType}`);
@@ -934,9 +1125,11 @@ export class ResponsesWsSession implements WsBridgeSession {
                         const text = await response.text();
                         if (!response.ok) {
                             this.history.clear();
+                            this.probeTerminal = true;
                             sendFrame(text || errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
                             return;
                         }
+                        this.probeTerminal = true;
                         sendFrame(text);
                         return;
                     }
@@ -961,6 +1154,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                             if (!object(frame)) continue;
                             if (["response.completed", "response.failed", "response.incomplete", "error"].includes(String(frame.type))) {
                                 sawTerminal = true;
+                                this.probeTerminal = true;
                                 // #3342: even a no-generation warmup must establish a usable
                                 // client checkpoint, so a later previous_response_id
                                 // continuation resolves instead of throwing not_found.
@@ -971,17 +1165,21 @@ export class ResponsesWsSession implements WsBridgeSession {
                     }
                     if (!sawTerminal) {
                         this.history.clear();
+                        this.probeTerminal = true;
                         sendFrame(response.ok
                             ? errorFrame("incomplete_response", "Warmup ended without a terminal event", 502)
                             : errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
                     }
                 } catch {
                     this.history.clear();
+                    this.probeTerminal = true;
                     this.context.log("warn", "probe relay failed");
                     sendFrame(errorFrame("invalid_request", "Probe relay failed", 502));
                 } finally {
                     this.active = undefined;
+                    this.probeTerminal = false;
                     this.busy = false;
+                    this.drainQueuedNext();
                 }
             })();
             return;
@@ -1029,13 +1227,17 @@ export class ResponsesWsSession implements WsBridgeSession {
                 if (!res.writableEnded) res.end();
             } finally {
                 this.active = undefined;
+                this.probeTerminal = false;
                 this.busy = false;
+                this.drainQueuedNext();
             }
         });
     }
 
     onClose(code: number): void {
         this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}`);
+        this.queuedNext = undefined;
+        this.probeTerminal = false;
         this.active?.destroy();
         this.transport.close("client-close");
         this.history.clear();
@@ -1043,6 +1245,8 @@ export class ResponsesWsSession implements WsBridgeSession {
     }
 
     shutdown(reason: string): void {
+        this.queuedNext = undefined;
+        this.probeTerminal = false;
         this.transport.close(reason);
         this.history.clear();
         this.active?.destroy();

@@ -3345,7 +3345,7 @@ export class SessionStore {
         }
     }
 
-    private guardedBuild(session: Session): () => PersistedSession {
+    private guardedBuild(session: Session, shadowStatus?: { ok: boolean }): () => PersistedSession {
         // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
         // the kernel write chain may invoke the builder on a later tick than
         // the caller (serialized chains, #2674), and the stamp must describe
@@ -3382,11 +3382,12 @@ export class SessionStore {
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
-                if (!this.egressProjectionFrozen(session)) {
-                    this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+                if (!this.egressProjectionFrozen(session) && this.shadow) {
+                    const ok = this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                             : undefined, session.contentStore ?? undefined);
+                    if (shadowStatus) shadowStatus.ok = ok;
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3407,7 +3408,10 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            if (!this.egressProjectionFrozen(session) && this.shadow) {
+                const ok = this.shadow.record(disk);
+                if (shadowStatus) shadowStatus.ok = ok;
+            }
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3935,6 +3939,10 @@ export class SessionStore {
      *  check and the build), so concurrent callers there cannot interleave
      *  either. Do NOT regress this by eager-snapshotting the record here. */
     async writeNow(session: Session): Promise<void> {
+        await this.writeNowInternal(session);
+    }
+
+    private async writeNowInternal(session: Session): Promise<boolean> {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
         if (!this.saveContentStore(session)) {
             // #6793-review: see scheduleSave — the arm is useless without a
@@ -3942,6 +3950,7 @@ export class SessionStore {
             this.durabilityArms.delete(session.id);
             throw new Error(`Originals were not saved for ${session.id}`);
         }
+        const shadowStatus = { ok: true };
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
             if (frozen) this.noteFrozenSkip(session.id, "writeNow");
@@ -3949,7 +3958,7 @@ export class SessionStore {
             // sync build subsumes it; later mutations re-arm on their own.
             this.writerOffPending.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
-            const rec = this.guardedBuild(session)();
+            const rec = this.guardedBuild(session, shadowStatus)();
             this.maybeCutForkBase(session);
             this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only build landed
             if (!this.egressProjectionFrozen(session)) {
@@ -3970,7 +3979,7 @@ export class SessionStore {
                 // holds the same bytes on disk.
                 this.lastSaveLanded.set(session.id, true);
             }
-            return;
+            return shadowStatus.ok;
         }
         // #6793-review: full-build path (store.writeNow) never consults the
         // durability arm — clear it so it cannot pin state after eviction.
@@ -3979,7 +3988,7 @@ export class SessionStore {
         this.saveWritesInFlight.add(session.id);
         const rec: { v: PersistedSession | null } = { v: null };
         try {
-            await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
+            await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session, shadowStatus)(); rec.v = r; return r; }));
         } catch (err) {
             this.saveWritesInFlight.delete(session.id);
             throw err;
@@ -3994,6 +4003,7 @@ export class SessionStore {
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
         this.drainFlushWaiters(session.id, true);
+        return shadowStatus.ok;
     }
 
     /** #5874 P2-final: the IN-REQUEST snapshot application — persist the
@@ -4018,10 +4028,15 @@ export class SessionStore {
      *  write (compare against session.revisionEpoch afterwards). */
     async flushSessionNow(session: Session): Promise<{ ok: boolean; epoch: number | undefined }> {
         const epoch = session.revisionEpoch;
+        let shadowOk = true;
         try {
-            await this.writeNow(session);
+            shadowOk = await this.writeNowInternal(session);
         } catch (err) {
             this.log("warn", `[persist] ${session.id}: in-request snapshot flush failed (round stays on the legacy egress path): ${String(err).slice(0, 200)}`);
+            return { ok: false, epoch };
+        }
+        if (!shadowOk) {
+            this.scheduleSave(session);
             return { ok: false, epoch };
         }
         if ((session.revisionEpoch ?? 0) !== (epoch ?? 0)) {

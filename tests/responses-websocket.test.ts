@@ -12,7 +12,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { Agent } from "undici";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { ResponsesWsHistory, ResponsesWsUpstream, finalizeResponsesWsUpstreamHeaders } from "../src/responses-ws.ts";
+import { ResponsesWsHistory, ResponsesWsUpstream, finalizeResponsesWsUpstreamHeaders, _setWsInterruptAckTimeoutForTest } from "../src/responses-ws.ts";
 import { _liveUpstreamTimersForTest } from "../src/fetch-util.ts";
 import { proxyDispatcher } from "../src/upstream-proxy.ts";
 import { _resetUpstreamThrottleForTest } from "../src/upstream-throttle.ts";
@@ -20,7 +20,7 @@ import { ensureRootCA, mintHostCert, rootCaPath } from "../src/ca.ts";
 import { validateResponsesWsCreate } from "./wire-contract-fakes.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { peekSession } from "../src/session.ts";
+import { peekSession, withSessionLock } from "../src/session.ts";
 import { BILI_ACP_TOOLS_RESPONSES } from "../src/compress-tool.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { createOpencodeV2Setup, type V2HttpRequestEvent } from "../src/agent/opencode-v2.ts";
@@ -58,7 +58,7 @@ test("WS history: expand deltas, exact-prefix continuation, and reset after a fo
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "failed", input: [] }), /previous_response_not_found/);
 });
 
-test("WS history: delta ignores per-turn client_metadata and echoed item metadata, falls back on semantic change", () => {
+test("WS history: delta ignores per-turn client_metadata and echoed volatile bookkeeping, preserves executed_tool_calls and semantic changes", () => {
     const history = new ResponsesWsHistory();
     const base = {
         model: "gpt-6.3-astra",
@@ -79,7 +79,15 @@ test("WS history: delta ignores per-turn client_metadata and echoed item metadat
         role: "assistant",
         status: "completed",
         metadata: { turn_id: "turn-1" },
-        internal_chat_message_metadata_passthrough: { turn_id: "turn-1", create_time: 1.5, content_token_count: 10 },
+        internal_chat_message_metadata_passthrough: {
+            turn_id: "turn-1",
+            create_time: 1.5,
+            content_token_count: 10,
+            executed_tool_calls: [{ call_id: "call_1", tool_result_metadata: { status: "pending" } }],
+            tool_calls_complete: false,
+            cell_id: "cell_1",
+            content_item_metadata: [{ kind: "text" }],
+        },
         content: [{ type: "output_text", text: "ok" }],
     }];
     history.commit(base, { id: "resp_cm_1", status: "completed", output });
@@ -91,7 +99,15 @@ test("WS history: delta ignores per-turn client_metadata and echoed item metadat
     const echoed = {
         type: "message",
         role: "assistant",
-        internal_chat_message_metadata_passthrough: { turn_id: "turn-1", create_time: 1.5, content_item_kinds: ["unknown"] },
+        internal_chat_message_metadata_passthrough: {
+            turn_id: "turn-99",
+            create_time: 9.9,
+            content_item_kinds: ["unknown"],
+            executed_tool_calls: [{ call_id: "call_1", tool_result_metadata: { status: "pending" } }],
+            tool_calls_complete: false,
+            cell_id: "cell_1",
+            content_item_metadata: [{ kind: "text" }],
+        },
         content: [{ type: "output_text", text: "ok" }],
     };
     const next = { ...base, client_metadata: nextMeta, input: [user("old"), echoed, user("new")] };
@@ -99,6 +115,7 @@ test("WS history: delta ignores per-turn client_metadata and echoed item metadat
     assert.equal(cont.previous_response_id, "resp_cm_1");
     assert.deepEqual(cont.input, [user("new")]);
     assert.deepEqual(cont.client_metadata, nextMeta, "new client_metadata preserved on delta frame");
+    // Top-level semantic field changes must fall back to full.
     for (const override of [
         { model: "gpt-6.3-other" },
         { reasoning: { effort: "low", summary: "auto" } },
@@ -107,6 +124,25 @@ test("WS history: delta ignores per-turn client_metadata and echoed item metadat
     ]) {
         const changed = { ...next, ...override };
         assert.deepEqual(history.continuation(changed), changed, `semantic change ${Object.keys(override)[0]} must fall back to full`);
+    }
+    // Semantic passthrough/metadata changes on echoed items (late tool results, etc.) MUST fall back to full.
+    const lateToolEcho = {
+        ...echoed,
+        internal_chat_message_metadata_passthrough: {
+            ...echoed.internal_chat_message_metadata_passthrough,
+            executed_tool_calls: [{ call_id: "call_1", tool_result_metadata: { status: "ok", bytes: 42 } }],
+        },
+    };
+    const semanticItemChanges: Array<[string, Item]> = [
+        ["executed_tool_calls.tool_result_metadata", lateToolEcho],
+        ["tool_calls_complete", { ...echoed, internal_chat_message_metadata_passthrough: { ...echoed.internal_chat_message_metadata_passthrough, tool_calls_complete: true } }],
+        ["cell_id", { ...echoed, internal_chat_message_metadata_passthrough: { ...echoed.internal_chat_message_metadata_passthrough, cell_id: "cell_2" } }],
+        ["content_item_metadata", { ...echoed, internal_chat_message_metadata_passthrough: { ...echoed.internal_chat_message_metadata_passthrough, content_item_metadata: [{ kind: "tool" }] } }],
+        ["metadata.custom", { ...echoed, metadata: { turn_id: "turn-99", custom: "changed" } }],
+    ];
+    for (const [label, mutatedEcho] of semanticItemChanges) {
+        const mutated = { ...next, input: [user("old"), mutatedEcho, user("new")] };
+        assert.deepEqual(history.continuation(mutated), mutated, `${label} change must fall back to full`);
     }
 });
 
@@ -219,6 +255,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     let stalled = false;
     let disconnect = false;
     let terminalMode: "completed" | "failed" | "incomplete" | "hold" | "disconnect" = "completed";
+    let interruptMode: "ack-then-incomplete" | "completed-then-ack-delayed" | "completed-then-rejected-delayed" | "completed-no-ack" = "ack-then-incomplete";
     let finishHeld: (() => void) | undefined;
     let lastHeldId: string | undefined;
     let connections = 0;
@@ -230,9 +267,24 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
         if (request.type === "response.interrupt") {
             interrupts.push(request);
             const targetId = typeof request.response_id === "string" ? request.response_id : lastHeldId ?? `resp_ws_${serial}`;
+            const finishFn = finishHeld;
             finishHeld = undefined;
-            peer.send(JSON.stringify({ type: "response.interrupted", response_id: targetId }));
-            peer.send(JSON.stringify({ type: "response.incomplete", response: { id: targetId, object: "response", status: "incomplete", output: [] } }));
+            if (interruptMode === "ack-then-incomplete") {
+                peer.send(JSON.stringify({ type: "response.interrupt.accepted", response_id: targetId }));
+                peer.send(JSON.stringify({ type: "response.incomplete", response: { id: targetId, object: "response", status: "incomplete", output: [] } }));
+            } else if (interruptMode === "completed-then-ack-delayed") {
+                if (finishFn) finishFn();
+                setTimeout(() => {
+                    if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ type: "response.interrupt.accepted", response_id: targetId }));
+                }, 25);
+            } else if (interruptMode === "completed-then-rejected-delayed") {
+                if (finishFn) finishFn();
+                setTimeout(() => {
+                    if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ type: "response.interrupt.rejected", response_id: targetId }));
+                }, 25);
+            } else if (interruptMode === "completed-no-ack") {
+                if (finishFn) finishFn();
+            }
             return;
         }
         const violations = validateResponsesWsCreate(request);
@@ -293,16 +345,24 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
         return client;
     };
     const peer = await openPeer();
-    async function turn(input: Item[], previous?: string, extra: Item = {}, client = peer): Promise<Item[]> {
+    async function turn(input: Item[], previous?: string, extra: Item = {}, client = peer, opts: { stopOnError?: boolean; awaitInterruptAck?: boolean } = {}): Promise<Item[]> {
+        const stopOnError = opts.stopOnError ?? true;
+        const awaitInterruptAck = opts.awaitInterruptAck ?? false;
         return new Promise((resolve, reject) => {
             const events: Item[] = [];
+            let sawTerminal = false;
+            let sawInterruptAck = false;
             const cleanup = (): void => { clearTimeout(timer); client.off("message", onMessage); client.off("close", onClose); };
             const timer = setTimeout(() => { cleanup(); reject(new Error("WS turn timed out")); }, 10000);
             const onClose = (): void => { cleanup(); reject(new Error("WS client closed")); };
             const onMessage = (raw: WebSocket.RawData): void => {
                 const event = JSON.parse(raw.toString()) as Item;
                 events.push(event);
-                if (["response.completed", "response.failed", "response.incomplete", "error"].includes(String(event.type))) {
+                const t = String(event.type);
+                if (t === "response.interrupt.accepted" || t === "response.interrupt.rejected") sawInterruptAck = true;
+                if (t === "response.completed" || t === "response.failed" || t === "response.incomplete") sawTerminal = true;
+                if (t === "error" && stopOnError) sawTerminal = true;
+                if (sawTerminal && (!awaitInterruptAck || sawInterruptAck)) {
                     cleanup();
                     resolve(events);
                 }
@@ -316,6 +376,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
         logPath: path.join(tmp, "bili.log"),
         connectionCount: () => connections,
         setTerminalMode: (value: typeof terminalMode) => { terminalMode = value; },
+        setInterruptMode: (value: typeof interruptMode) => { interruptMode = value; },
         finishHeld: () => { assert.ok(finishHeld); const finish = finishHeld; finishHeld = undefined; finish(); },
         closeUpstream: async () => {
             const closed = [...wss.clients].map(client => once(client, "close"));
@@ -733,41 +794,142 @@ test("Responses WS faults: an overlapping create is rejected without corrupting 
     } finally { await f.close(); }
 });
 
-test("Responses WS busy frames: forwards response.interrupt, rejects oversized response.create with frame_type", { timeout: 30000 }, async () => {
+test("Responses WS busy frames: oversized tail type logs unknown, leading type logs response.create, wrong interrupt id rejected", { timeout: 30000 }, async () => {
     const f = await fixture();
     try {
         f.setToolArguments("{}");
         f.setTerminalMode("hold");
-        const created = nextEvent(f.peer, "response.created");
         const delivered = nextEvent(f.peer, "response.function_call_arguments.done");
-        const active = f.turn([user("interruptible turn")]);
-        const respId = ((await created).response as Item).id as string;
+        const active = f.turn([user("active turn")], undefined, {}, f.peer, { stopOnError: false });
         await delivered;
 
-        // Mid-stream response.interrupt is forwarded upstream without 409; socket stays usable.
-        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, discard_partial_items: false }));
-        const events = await active;
-        assert.ok(events.some(e => e.type === "response.interrupted" && e.response_id === respId), JSON.stringify(events));
-        assert.ok(events.some(e => e.type === "response.incomplete"), JSON.stringify(events));
-        assert.ok(!events.some(e => e.type === "error" && (e.error as Item | undefined)?.code === "response_in_progress"));
-        assert.equal(f.interrupts.length, 1);
-        assert.equal(f.interrupts[0].response_id, respId);
+        // Oversized (>64KiB) with nested {"type":"message"} before trailing top-level "type":"response.create" must log unknown (never "message").
+        const tailErr = nextEvent(f.peer, "error");
+        f.peer.send(JSON.stringify({ input: [user("z".repeat(70_000))], type: "response.create" }));
+        assert.equal(((await tailErr).error as Item).code, "response_in_progress");
+        await readLogUntil(f.logPath, [/client rejected reason=response-in-progress frame_type=unknown/]);
 
-        // Next turn over the same socket works, and oversized (>64KiB) overlapping response.create is rejected with frame_type logged.
-        const secondDelivered = nextEvent(f.peer, "response.function_call_arguments.done");
-        const second = f.turn([user("after interrupt")]);
-        await secondDelivered;
-        const bigPayload = "x".repeat(70_000);
-        f.peer.send(JSON.stringify({ type: "response.create", input: [user(bigPayload)] }));
-        const secondEvents = await second;
-        const errEv = secondEvents.find(e => e.type === "error");
-        assert.equal((errEv?.error as Item | undefined)?.code, "response_in_progress");
-        assert.equal(f.rows.length, 2);
+        // Oversized (>64KiB) with leading top-level "type":"response.create" still logs response.create.
+        const leadErr = nextEvent(f.peer, "error");
+        f.peer.send(JSON.stringify({ type: "response.create", input: [user("y".repeat(70_000))] }));
+        assert.equal(((await leadErr).error as Item).code, "response_in_progress");
         await readLogUntil(f.logPath, [/client rejected reason=response-in-progress frame_type=response\.create/]);
+
+        // Wrong response_id must be rejected locally without forwarding upstream or aborting the active turn.
+        const rejected = nextEvent(f.peer, "response.interrupt.rejected");
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: "resp_wrong", mode: "discard_partial_items" }));
+        assert.equal((await rejected).response_id, "resp_wrong");
+        assert.equal(f.interrupts.length, 0);
+        assert.equal(f.rows.length, 1);
+
         f.setTerminalMode("completed");
-        const done = nextEvent(f.peer, "response.completed");
         f.finishHeld();
-        assert.equal(((await done).response as Item).status, "completed");
+        const events = await active;
+        assert.equal(completed(events).status, "completed");
+    } finally { await f.close(); }
+});
+
+test("Responses WS interrupt: handles ack-before-incomplete, completed-before-delayed-ack, delayed-reject, and timeout", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        f.setToolArguments("{}");
+        f.setTerminalMode("hold");
+
+        // Order A: ack arrives before incomplete.
+        f.setInterruptMode("ack-then-incomplete");
+        let created = nextEvent(f.peer, "response.created");
+        let delivered = nextEvent(f.peer, "response.function_call_arguments.done");
+        let active = f.turn([user("interrupt order A")], undefined, {}, f.peer, { awaitInterruptAck: true });
+        let respId = ((await created).response as Item).id as string;
+        await delivered;
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+        let events = await active;
+        assert.ok(events.some(e => e.type === "response.interrupt.accepted" && e.response_id === respId), JSON.stringify(events));
+        assert.ok(events.some(e => e.type === "response.incomplete"), JSON.stringify(events));
+        assert.equal(f.interrupts.at(-1)?.mode, "discard_partial_items");
+
+        // Order B: response.completed arrives BEFORE response.interrupt.accepted (+25ms).
+        f.setInterruptMode("completed-then-ack-delayed");
+        created = nextEvent(f.peer, "response.created");
+        delivered = nextEvent(f.peer, "response.function_call_arguments.done");
+        active = f.turn([user("interrupt order B")], undefined, {}, f.peer, { awaitInterruptAck: true });
+        respId = ((await created).response as Item).id as string;
+        await delivered;
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+        events = await active;
+        assert.ok(events.some(e => e.type === "response.interrupt.accepted" && e.response_id === respId), JSON.stringify(events));
+        assert.equal(completed(events).id, respId);
+
+        // Order C: response.completed arrives BEFORE response.interrupt.rejected (+25ms).
+        f.setInterruptMode("completed-then-rejected-delayed");
+        created = nextEvent(f.peer, "response.created");
+        delivered = nextEvent(f.peer, "response.function_call_arguments.done");
+        active = f.turn([user("interrupt reject")], undefined, {}, f.peer, { awaitInterruptAck: true });
+        respId = ((await created).response as Item).id as string;
+        await delivered;
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+        events = await active;
+        assert.ok(events.some(e => e.type === "response.interrupt.rejected" && e.response_id === respId), JSON.stringify(events));
+        assert.equal(completed(events).id, respId);
+
+        // Timeout: response.completed arrives, ack never arrives; turn finishes without hanging and next turn succeeds.
+        _setWsInterruptAckTimeoutForTest(50);
+        try {
+            f.setInterruptMode("completed-no-ack");
+            created = nextEvent(f.peer, "response.created");
+            delivered = nextEvent(f.peer, "response.function_call_arguments.done");
+            active = f.turn([user("interrupt timeout")], undefined, {}, f.peer);
+            respId = ((await created).response as Item).id as string;
+            await delivered;
+            f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+            events = await active;
+            assert.equal(completed(events).id, respId);
+            await readLogUntil(f.logPath, [/upstream interrupt ack timed out/]);
+        } finally {
+            _setWsInterruptAckTimeoutForTest(undefined);
+        }
+
+        f.setTerminalMode("completed");
+        const next = completed(await f.turn([user("after timeout")]));
+        assert.equal(next.status, "completed");
+    } finally { await f.close(); }
+});
+
+test("Responses WS post-terminal: queues small and 70KB next turn while session lock holds cleanup (no 409)", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        f.setToolArguments("{}");
+        for (const payloadText of ["small-next-turn", "L".repeat(70_000)]) {
+            f.setTerminalMode("hold");
+            const firstDone = nextEvent(f.peer, "response.completed");
+            const delivered = nextEvent(f.peer, "response.function_call_arguments.done");
+            const firstTurn = f.turn([user("seed-" + payloadText.slice(0, 5))]);
+            await delivered;
+            const session = peekSession(f.sid)!;
+            assert.ok(session);
+            let releaseLock!: () => void;
+            const lockHeld = new Promise<void>(resolve => { releaseLock = resolve; });
+            let lockAcquired!: () => void;
+            const acquired = new Promise<void>(resolve => { lockAcquired = resolve; });
+            const locker = withSessionLock(session, async () => { lockAcquired(); await lockHeld; });
+            await acquired;
+
+            f.setTerminalMode("completed");
+            f.finishHeld();
+            const firstResp = (await firstDone).response as Item;
+            const call = (firstResp.output as Item[])[0];
+
+            // Turn 1 emitted response.completed, but handle.ts is blocked on session lock before busy clears.
+            const nextEvents = f.turn([{ type: "function_call_output", call_id: call.call_id, output: payloadText }], firstResp.id as string);
+            await new Promise(r => setTimeout(r, 30));
+            releaseLock();
+            await locker;
+            await firstTurn;
+            const secondEvents = await nextEvents;
+            assert.ok(!secondEvents.some(e => e.type === "error" && (e.error as Item | undefined)?.code === "response_in_progress"), JSON.stringify(secondEvents));
+            assert.equal(completed(secondEvents).status, "completed");
+            assert.equal(f.rows.at(-1)?.request.previous_response_id, firstResp.id);
+        }
     } finally { await f.close(); }
 });
 
