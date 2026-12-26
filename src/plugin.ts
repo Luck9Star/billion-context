@@ -4320,7 +4320,8 @@ export async function pipePluginChatWithStrip(
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
-            if (session) noteAbortedTurn(session);
+            // A turn that already reached its terminal frame is complete, not aborted (omp closes the socket on message_stop): no stamp, so the flat-growth cadence is not reset on every turn.
+            if (session && !sawTerminal) noteAbortedTurn(session);
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
             if (sawTerminal && !sawReplyError) reply?.save();
@@ -5418,8 +5419,8 @@ export async function pipePluginResponsesWithStrip(
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
-            // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
-            if (session) noteAbortedTurn(session);
+            // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor. A completed turn (replyCompleted) is a hangup, not an abort.
+            if (session && !replyCompleted) noteAbortedTurn(session);
             // Completed turn, dead socket: keep the reply for the handoff render.
             if (replyCompleted) reply?.save();
             return;

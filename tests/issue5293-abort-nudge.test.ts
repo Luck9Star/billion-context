@@ -305,3 +305,112 @@ test("#5293: esc-interrupted output is absorbed, not nudged, on the resume turn"
         try { rmrf(tmpRoot); } catch { /* ignore */ }
     }
 });
+
+// Negative row (#3617): a client that hangs up AFTER the terminal frame completed its
+// turn — that is not an abort. omp closes the socket on message_stop, before the proxy
+// calls res.end(); without the guard every omp turn stamped abortReanchor and reset the
+// flat-growth cadence (8-day log: 63,597 "aborted" turns, 99% with usage landed; 36% of
+// all T1 injects were re-armed by that reset).
+test("5293 negative: hangup after the terminal frame is a completed turn — no abort stamp, no cadence reset", async () => {
+    let proxy: http.Server | undefined;
+    let upstream: http.Server | undefined;
+    const closeServer = (s: http.Server | undefined): Promise<void> => s ? new Promise<void>((resolve, reject) => {
+        s.closeAllConnections?.();
+        s.close((e) => (e ? reject(e) : resolve()));
+    }) : Promise.resolve();
+    const { startServer } = await import("../src/server.ts");
+    const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+    const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
+    const { defaultConfig } = await import("acp-kernel");
+    const { setLogCapture } = await import("../src/logger.ts");
+    const { rmrf } = await import("./tmp-rm.ts");
+    const logLines: string[] = [];
+    setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
+    setRegistryForTest({});
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    try {
+        let turn = 0;
+        const bodies: string[] = [];
+        upstream = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+                turn++;
+                const idx = bodies.length;
+                const body = Buffer.concat(chunks).toString("utf8");
+                bodies.push(body);
+                const parsedBody = JSON.parse(body) as { messages?: Array<{ content: unknown }> };
+                // The meter follows the real payload (same shape as the positive row), so the
+                // next turn's body is measurably bigger than the pre-hangup anchor.
+                // Under-report the meter (a cache-hit report): the next turn's raw-history
+                // upper bound then towers 8x over it, so prepare sizes on the local
+                // estimate — the regime real omp sessions are in when they re-nag.
+                const inputTokens = estTok(SYSTEM) + Math.ceil(JSON.stringify(parsedBody.messages ?? []).length / 4);
+                const sse = (ev: string, data: object) => res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+                sse("message_start", { type: "message_start", message: { id: "msg-neg", role: "assistant", model: MODEL, content: [], usage: { input_tokens: inputTokens, output_tokens: 0 } } });
+                sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } });
+                sse("message_stop", { type: "message_stop" });
+                // Turn 1 only: hold the upstream socket open after the terminal frame so
+                // the client's hangup lands while the proxy is still reading. Later
+                // turns end cleanly (the proxy forwards EOF), like a normal completion.
+                if (turn >= 2) res.end();
+            });
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const upstreamPort = (upstream.address() as { port: number }).port;
+        const opts: ProxyOptions = {
+            port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
+            routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { [MODEL]: { context: LIMIT } } } } as ProxyOptions["routes"],
+            modelContextLimit: LIMIT, kernelConfig: defaultConfig(LIMIT), compress: { injectTool: true, injectNudge: true },
+            promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: true, debug: false, passthrough: false,
+            autoUpdate: false, compat: { roles: {} }, streamErrorShape: "protocol", passthroughSource: null,
+            autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
+            mitm: { enabled: false, domains: [] },
+        };
+        proxy = await startServer(opts);
+        await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+        const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
+        const headers = { "content-type": "application/json", "x-bili-plugin": "omp", "x-bili-plugin-conversation": "conv-5293-neg" };
+        // omp: read until message_stop, then drop the socket without waiting for EOF.
+        // History grows every turn like a real agent loop, so the kernel meter
+        // moves past any stale stamp.
+        const H: Msg[] = [];
+        const postHangup = async (hangup: boolean): Promise<void> => {
+            const ac = new AbortController();
+            const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 4096, stream: true, system: SYSTEM, messages: [...H, { role: "user", content: H.length === 0 ? "hi" : filler(H.length, 130_000) }] }), signal: ac.signal });
+            assert.ok(res.ok && res.body, "request must start streaming");
+            const reader = res.body.getReader();
+            const dec = new TextDecoder();
+            let wire = "";
+            while (!wire.includes("message_stop")) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                wire += dec.decode(chunk.value, { stream: true });
+            }
+            if (hangup) ac.abort(); else while (!(await reader.read()).done) { /* drain to EOF */ }
+            H.push({ role: "user", content: [{ type: "text", text: "hi" }] }, { role: "assistant", content: [{ type: "text", text: "ok" }] });
+        };
+        // One completed turn ending in a client hangup after message_stop, then two
+        // clean turns. Without the guard the hangup stamps abortReanchor; the resume turn
+        // sizes on the stamp's own meter (tokenCount == anchor, no absorb), so the stamp
+        // waits and the turn after it consumes it ("aborted-turn growth absorbed").
+        await postHangup(true);
+        // The following turns complete cleanly. Without the guard the stamp waits while
+        // the resume turn sizes on its own meter, then is consumed once the meter moves.
+        await postHangup(false);
+        await postHangup(false);
+        await new Promise((r) => setTimeout(r, 200));
+        assert.ok(logLines.some((l) => l.includes("client aborted mid-stream")), "the hangup must reach the abort catch (otherwise this row proves nothing)");
+        // The stamp itself is session-internal (not logged); the second hangup turn
+        // would absorb it on its next nudge decision ("aborted-turn growth absorbed")
+        // — that line is the observable. A completed turn must never produce it.
+        assert.ok(!logLines.some((l) => l.includes("aborted-turn growth absorbed")), `a completed turn must not be absorbed as an abort: ${JSON.stringify(logLines.filter((l) => /abort|absorb/.test(l)))}`);
+    } finally {
+        await closeServer(proxy);
+        await closeServer(upstream);
+        try { rmrf(tmpRoot); } catch { /* ignore */ }
+    }
+});
