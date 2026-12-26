@@ -898,9 +898,15 @@ test("Responses WS interrupt: handles ack orders, .failed ack, wrong/missing ack
         const failStart = Date.now();
         f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
         events = await active;
-        assert.ok(Date.now() - failStart < 1000, "response.interrupt.failed must settle promptly without hitting the 2s timeout");
         assert.ok(events.some(e => e.type === "response.interrupt.failed" && e.response_id === respId), JSON.stringify(events));
         assert.equal(completed(events).id, respId);
+        // Following turn must proceed without waiting for the 2000ms upstream ack timeout (bites Fix C upstream).
+        f.setTerminalMode("completed");
+        const afterFailed = completed(await f.turn([user("immediately after failed interrupt")]));
+        assert.equal(afterFailed.status, "completed");
+        assert.ok(Date.now() - failStart < 1000, "response.interrupt.failed must settle upstream promptly without hitting the 2s timeout");
+        assert.ok(!fs.readFileSync(f.logPath, "utf8").includes("upstream interrupt ack timed out"), "response.interrupt.failed must not log interrupt ack timeout");
+        f.setTerminalMode("hold");
 
         // Fix B: upstream wrong response_id and missing response_id acks must be dropped before forwarding.
         f.setInterruptMode("wrong-and-missing-ack-then-valid");
@@ -970,6 +976,182 @@ test("Responses WS interrupt: handles ack orders, .failed ack, wrong/missing ack
         assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must have been reset on interrupted turn");
         assert.ok(!JSON.stringify(f.rows.at(-1)?.full).includes("stale-incomplete-output"), "stale incomplete output must not be replayed on the next turn");
     } finally { await f.close(); }
+});
+
+test("Responses WS warmup probe (generate:false): accepted, failed, and timed-out interrupts never commit checkpoint", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        f.setToolArguments(undefined as unknown as string);
+        // Positive control: uninterrupted warmup commits client checkpoint so previous_response_id continuation resolves without error.
+        f.setTerminalMode("completed");
+        const okWarmup = completed(await f.turn([], undefined, { generate: false }));
+        const okWarmupText = (((okWarmup.output as Item[])[0]?.content as Item[] | undefined)?.[0]?.text as string | undefined) ?? "";
+        const okCont = completed(await f.turn([user("continue after healthy warmup")], okWarmup.id as string));
+        assert.equal(okCont.status, "completed");
+        assert.ok(okWarmupText && JSON.stringify(f.rows.at(-1)?.full).includes(okWarmupText));
+
+        // 1. Accepted interrupt on warmup probe.
+        f.setTerminalMode("hold");
+        f.setInterruptMode("completed-then-ack-delayed");
+        let created = nextEvent(f.peer, "response.created");
+        let itemDone = nextEvent(f.peer, "response.output_item.done");
+        let probe = f.turn([], undefined, { generate: false }, f.peer, { awaitInterruptAck: true });
+        let respId = ((await created).response as Item).id as string;
+        await itemDone;
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+        let events = await probe;
+        assert.ok(events.some(e => e.type === "response.interrupt.accepted" && e.response_id === respId), JSON.stringify(events));
+        const acceptedText = (((completed(events).output as Item[])[0]?.content as Item[] | undefined)?.[0]?.text as string | undefined) ?? "";
+        let cont = await f.turn([user("after accepted warmup")], respId);
+        assert.equal(cont.at(-1)?.type, "error");
+        assert.equal((cont.at(-1)?.error as Item).code, "previous_response_not_found");
+        f.setTerminalMode("completed");
+        const fullAfterAcc = completed(await f.turn([user("fresh after accepted warmup")]));
+        assert.equal(fullAfterAcc.status, "completed");
+        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined);
+        if (acceptedText) assert.ok(!JSON.stringify(f.rows.at(-1)?.full).includes(acceptedText));
+
+        // 2. Failed interrupt on warmup probe.
+        f.setTerminalMode("hold");
+        f.setInterruptMode("completed-then-failed-delayed");
+        created = nextEvent(f.peer, "response.created");
+        itemDone = nextEvent(f.peer, "response.output_item.done");
+        probe = f.turn([], undefined, { generate: false }, f.peer, { awaitInterruptAck: true });
+        respId = ((await created).response as Item).id as string;
+        await itemDone;
+        const failStart = Date.now();
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+        events = await probe;
+        assert.ok(events.some(e => e.type === "response.interrupt.failed" && e.response_id === respId), JSON.stringify(events));
+        cont = await f.turn([user("after failed warmup")], respId);
+        assert.ok(Date.now() - failStart < 1000, "warmup probe .failed interrupt must settle promptly");
+        assert.equal(cont.at(-1)?.type, "error");
+        assert.equal((cont.at(-1)?.error as Item).code, "previous_response_not_found");
+
+        // 3. Timed-out interrupt on warmup probe.
+        _setWsInterruptAckTimeoutForTest(40);
+        try {
+            f.setTerminalMode("hold");
+            f.setInterruptMode("completed-no-ack");
+            created = nextEvent(f.peer, "response.created");
+            itemDone = nextEvent(f.peer, "response.output_item.done");
+            probe = f.turn([], undefined, { generate: false }, f.peer);
+            respId = ((await created).response as Item).id as string;
+            await itemDone;
+            f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+            events = await probe;
+            assert.equal(completed(events).id, respId);
+            await readLogUntil(f.logPath, [/upstream interrupt ack timed out/]);
+            cont = await f.turn([user("after timeout warmup")], respId);
+            assert.equal(cont.at(-1)?.type, "error");
+            assert.equal((cont.at(-1)?.error as Item).code, "previous_response_not_found");
+        } finally {
+            _setWsInterruptAckTimeoutForTest(undefined);
+        }
+    } finally { await f.close(); }
+});
+
+test("ResponsesWsUpstream direct: .failed settles promptly and interrupted turns reset upstream checkpoint even on matching prefix", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    const transport = new ResponsesWsUpstream();
+    const sendAndDrain = async (input: Item[], interruptAfterItem = false) => {
+        const started = Date.now();
+        const res = await transport.fetch(`${f.upstreamOrigin}/v1/responses`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "gpt-5.2", stream: true, input }),
+        });
+        assert.equal(res.status, 200);
+        assert.ok(res.body);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const events: Item[] = [];
+        let respId = "";
+        let lastItem: Item | undefined;
+        let sentInterrupt = false;
+        for (;;) {
+            const { done, value } = await reader.read();
+            buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+            let idx: number;
+            while ((idx = buffer.indexOf("\n\n")) >= 0) {
+                const block = buffer.slice(0, idx);
+                buffer = buffer.slice(idx + 2);
+                const data = block.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
+                if (!data || data === "[DONE]") continue;
+                const frame = JSON.parse(data) as Item;
+                events.push(frame);
+                if (frame.type === "response.created" && typeof (frame.response as Item)?.id === "string") {
+                    respId = (frame.response as Item).id as string;
+                }
+                if (frame.type === "response.output_item.done" && frame.item && typeof frame.item === "object") {
+                    lastItem = frame.item as Item;
+                    if (interruptAfterItem && !sentInterrupt && respId) {
+                        sentInterrupt = true;
+                        const sent = transport.sendInterrupt(respId, JSON.stringify({ type: "response.interrupt", response_id: respId, mode: "discard_partial_items" }));
+                        assert.equal(sent.ok, true);
+                    }
+                }
+            }
+            if (done) break;
+        }
+        return { events, elapsedMs: Date.now() - started, respId, lastItem };
+    };
+    try {
+        f.setToolArguments(undefined as unknown as string);
+
+        // Case 1 (C + D upstream on .failed): settles promptly and resets upstream checkpoint.
+        f.setTerminalMode("hold");
+        f.setInterruptMode("completed-then-failed-delayed");
+        const t1Input = [user("u1")];
+        const t1 = await sendAndDrain(t1Input, true);
+        assert.ok(t1.elapsedMs < 1000, `upstream .failed must settle promptly without 2s timeout, took ${t1.elapsedMs}ms`);
+        assert.ok(t1.events.some(e => e.type === "response.interrupt.failed" && e.response_id === t1.respId));
+        assert.ok(t1.lastItem);
+
+        // Turn 2 sends EXACT matching prefix of Turn 1 — must stay mode=full (previous_response_id undefined).
+        f.setTerminalMode("completed");
+        const t2Input = [...t1Input, t1.lastItem, user("u2")];
+        const t2 = await sendAndDrain(t2Input);
+        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must reset after .failed interrupt");
+        assert.ok(t2.lastItem);
+
+        // Positive control: Turn 3 with exact matching prefix of healthy Turn 2 MUST send delta.
+        const t3Input = [...t2Input, t2.lastItem, user("u3")];
+        await sendAndDrain(t3Input);
+        assert.equal(f.rows.at(-1)?.request.previous_response_id, t2.respId, "healthy turn with exact matching prefix must use delta");
+
+        // Case 2 (D upstream on accepted + empty completed after incomplete item).
+        f.setTerminalMode("hold");
+        f.setInterruptMode("accepted-empty-completed-after-incomplete-item");
+        const t4Input = [user("u4")];
+        const t4 = await sendAndDrain(t4Input, true);
+        assert.ok(t4.events.some(e => e.type === "response.interrupt.accepted" && e.response_id === t4.respId));
+        assert.ok(t4.lastItem);
+        f.setTerminalMode("completed");
+        const t5Input = [...t4Input, t4.lastItem, user("u5")];
+        await sendAndDrain(t5Input);
+        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must reset after accepted interrupt");
+
+        // Case 3 (D upstream on interrupt timeout).
+        _setWsInterruptAckTimeoutForTest(40);
+        try {
+            f.setTerminalMode("hold");
+            f.setInterruptMode("completed-no-ack");
+            const t6Input = [user("u6")];
+            const t6 = await sendAndDrain(t6Input, true);
+            assert.ok(t6.lastItem);
+            f.setTerminalMode("completed");
+            const t7Input = [...t6Input, t6.lastItem, user("u7")];
+            await sendAndDrain(t7Input);
+            assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must reset after interrupt timeout");
+        } finally {
+            _setWsInterruptAckTimeoutForTest(undefined);
+        }
+    } finally {
+        transport.close();
+        await f.close();
+    }
 });
 
 test("Responses WS post-terminal: queues small and 70KB next turn while session lock holds cleanup (no 409)", { timeout: 30000 }, async () => {

@@ -652,6 +652,11 @@ export class UnifiedShadow {
         return this.mode === "full";
     }
 
+    /** True when this sidecar delegates to an async StorageBackend (no sync SQLite handle). */
+    get isAsync(): boolean {
+        return this.sync === null;
+    }
+
     // engine/engineSource introspection lives in engineInfo (sqlite-only
     // diagnostics widened for network backends); runtime-status reads that.
 

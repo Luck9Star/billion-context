@@ -180,7 +180,6 @@ test("prepareResponses: unmasked SQLite failure retries, healthy turn syncs head
         const core = createCore();
         const id = "codex-real-flush-retry";
         const session = createSession(id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:1" });
-        session.meta.title = "stable title";
         const socket = new net.Socket();
         const runTurn = async (text: string) => {
             const req = new http.IncomingMessage(socket);
@@ -199,6 +198,7 @@ test("prepareResponses: unmasked SQLite failure retries, healthy turn syncs head
                 assert.ok(row, "session row must exist in SQLite");
                 return {
                     refs: db.getRefs(id).length,
+                    meta: JSON.parse(row.metaJson) as Record<string, unknown>,
                     stats: JSON.parse(row.statsJson) as Record<string, unknown>,
                     metadata: JSON.parse(row.metadataJson) as Record<string, unknown>,
                 };
@@ -207,12 +207,13 @@ test("prepareResponses: unmasked SQLite failure retries, healthy turn syncs head
             }
         };
         try {
-            // Turn 1: clean steady-state seed (title + metadata already persisted before fault injection).
-            await runTurn("seed turn");
+            // Turn 1: auto-derived title must be persisted to SQLite (restored parent assertion).
+            await runTurn("first prompt title seed");
             const afterTurn1 = readDb();
             assert.ok(afterTurn1.refs >= 1);
+            assert.equal(afterTurn1.meta.title, "first prompt title seed", "turn 1 auto-derived title must be persisted to SQLite");
 
-            // Turn 2: steady-state title is unchanged; ONLY the SQLite first-write failure triggers retry.
+            // Turn 2: steady-state title is now settled; ONLY the SQLite first-write failure triggers retry.
             ingestRowsCalls = 0;
             ingestCalls = 0;
             failNextIngest = true;
@@ -257,16 +258,121 @@ test("prepareResponses: unmasked SQLite failure retries, healthy turn syncs head
     }
 });
 
-test("prepareResponses: async StorageBackend first-write failure is not treated as durable and retries to persist refs", async () => {
+test("prepareResponses: dual-write header sync keeps monotonic updated_at so reload preserves new systemPromptTokens", async () => {
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "on";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-codex-dualwrite-ts-"));
+    const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
+    _setStoreForTest(store);
+    const socket = new net.Socket();
+    try {
+        const shadow = (store as unknown as { shadow?: { sync?: { updateSessionHeader: (...args: unknown[]) => boolean } } }).shadow;
+        assert.ok(shadow?.sync);
+        const origHeader = shadow.sync.updateSessionHeader.bind(shadow.sync);
+        let headerCalls = 0;
+        shadow.sync.updateSessionHeader = (...args: unknown[]) => { headerCalls++; return origHeader(...args); };
+        const origIngestRows = store.ingestRowsNow.bind(store);
+        let ingestRowsCalls = 0;
+        (store as unknown as { ingestRowsNow: typeof origIngestRows }).ingestRowsNow = (s: Session) => { ingestRowsCalls++; return origIngestRows(s); };
+
+        const opts = makeOpts();
+        const core = createCore();
+        const id = "codex-dualwrite-monotonic";
+        const session = createSession(id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:1" });
+        session.meta.title = "stable title";
+        const runTurn = async (text: string, tools?: ResponsesRequestBody["tools"]) => {
+            const req = new http.IncomingMessage(socket);
+            req.headers = { "session-id": id, "user-agent": "codex_exec/0.180.0" };
+            await prepareResponses(
+                { model: "gpt-5.2", stream: true, input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }], ...(tools ? { tools } : {}) },
+                req, opts, core, opts.kernelConfig, defaultPrompts, {}, () => {},
+                session, { value: id, source: "header", clientProvided: true },
+                false, "http://127.0.0.1:1", 200_000, undefined, false,
+            );
+        };
+
+        // Turn 1: seed dual-write envelope + SQLite row with small systemPromptTokens.
+        await runTurn("seed small prompt");
+        const initialSysTokens = session.metadata.systemPromptTokens as number;
+        await new Promise((r) => setTimeout(r, 15));
+
+        // Turn 2: simulate lagged session.lastSeen (older than envelope savedAt) and inflate tools so systemPromptTokens jumps.
+        const beforeTurn2 = Date.now();
+        session.lastSeen = beforeTurn2 - 500;
+        ingestRowsCalls = 0;
+        headerCalls = 0;
+        await runTurn("small user text", [
+            { type: "function", name: "big_tool", description: "T".repeat(16_000), parameters: { type: "object", properties: {} } },
+        ]);
+        const updatedSysTokens = session.metadata.systemPromptTokens as number;
+        assert.ok(updatedSysTokens > initialSysTokens + 1000, `expected systemPromptTokens jump (${updatedSysTokens} vs ${initialSysTokens})`);
+        assert.equal(headerCalls, 1, "turn 2 must take updateSessionHeader fast path");
+        assert.equal(ingestRowsCalls, 0, "turn 2 must skip full ingestRowsNow");
+
+        // Direct SQL MAX guard check: a lagged updateSessionHeader call must never roll back updated_at.
+        const db = UnifiedStore.open(path.join(dir, "index.db"));
+        try {
+            const row = db.getSessionRow(id);
+            assert.ok(row);
+            assert.ok(row.updatedAt >= beforeTurn2, `header sync updated_at (${row.updatedAt}) must be >= turn-2 envelope time (${beforeTurn2})`);
+            const kept = db.updateSessionHeader({
+                sessionId: id,
+                parentSessionId: row.parentSessionId ?? null,
+                protocol: row.protocol ?? null,
+                label: row.label ?? null,
+                title: row.title ?? null,
+                hostTitle: row.hostTitle ?? null,
+                namespace: row.namespace ?? "proxy",
+                origin: row.origin ?? null,
+                updatedAt: row.updatedAt - 500,
+                metaJson: row.metaJson,
+                statsJson: row.statsJson,
+                metadataJson: row.metadataJson,
+            });
+            assert.equal(kept, true);
+            assert.equal(db.getSessionRow(id)?.updatedAt, row.updatedAt, "SQL MAX(updated_at, @updatedAt) must prevent timestamp rollback");
+        } finally {
+            db.close();
+        }
+
+        // Reload via loadAll() (exercises buildForLoadAll stale-envelope guard) and verify new systemPromptTokens survived.
+        const freshStore = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
+        try {
+            const loaded = await freshStore.loadAll();
+            const reloaded = loaded.get(id);
+            assert.ok(reloaded, "loadAll must return dual-write session");
+            assert.equal(reloaded.metadata.systemPromptTokens, updatedSysTokens, "reload must keep updated systemPromptTokens instead of stale JSON envelope");
+            assert.equal(reloaded.stats.contextTokens, session.stats.contextTokens, "reload must keep updated contextTokens");
+        } finally {
+            freshStore.cancelAll();
+            freshStore.closeQuietly();
+        }
+    } finally {
+        socket.destroy();
+        store.cancelAll();
+        store.closeQuietly();
+        process.env.BILI_STORAGE_UNIFIED = prevMode;
+        process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
+        rmrf(dir);
+    }
+});
+
+test("prepareResponses: async StorageBackend first-write failure on steady turn retries to persist refs", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-codex-async-retry-"));
     const realBackend = await openBackend("sqlite", path.join(dir, "index.db"));
     let attempts = 0;
+    let failNext = false;
     const wrappedBackend = new Proxy(realBackend, {
         get(target, prop, receiver) {
             if (prop === "ingestSession") {
                 return async (...args: Parameters<typeof target.ingestSession>) => {
                     attempts++;
-                    if (attempts === 1) throw new Error("simulated async sqlite write failure");
+                    if (failNext) {
+                        failNext = false;
+                        throw new Error("simulated async sqlite write failure");
+                    }
                     return target.ingestSession(...args);
                 };
             }
@@ -284,21 +390,94 @@ test("prepareResponses: async StorageBackend first-write failure is not treated 
         const id = "codex-async-retry";
         const session = createSession(id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:1" });
         session.meta.title = "stable title";
-        const req = new http.IncomingMessage(socket);
-        req.headers = { "session-id": id, "user-agent": "codex_exec/0.180.0" };
-        await prepareResponses(
-            { model: "gpt-5.2", stream: true, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "async retry probe" }] }] },
-            req, opts, core, opts.kernelConfig, defaultPrompts, {}, () => {},
-            session, { value: id, source: "header", clientProvided: true },
-            false, "http://127.0.0.1:1", 200_000, undefined, false,
-        );
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-            if (attempts >= 2 && (await realBackend.getRefs(id)).length >= 1) break;
+        const runTurn = async (text: string) => {
+            const req = new http.IncomingMessage(socket);
+            req.headers = { "session-id": id, "user-agent": "codex_exec/0.180.0" };
+            await prepareResponses(
+                { model: "gpt-5.2", stream: true, input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] },
+                req, opts, core, opts.kernelConfig, defaultPrompts, {}, () => {},
+                session, { value: id, source: "header", clientProvided: true },
+                false, "http://127.0.0.1:1", 200_000, undefined, false,
+            );
+        };
+
+        // Turn 1: warm up steady state (title + stats/metadata settled).
+        await runTurn("async steady probe AAAA");
+        const settleDeadline = Date.now() + 5000;
+        let refsAfterTurn1 = 0;
+        while (Date.now() < settleDeadline) {
+            refsAfterTurn1 = (await realBackend.getRefs(id)).length;
+            if (refsAfterTurn1 >= 1 && attempts >= 2) break;
             await new Promise((r) => setTimeout(r, 15));
         }
-        assert.ok(attempts >= 2, `async backend write failure must retry, got attempts=${attempts}`);
-        assert.ok((await realBackend.getRefs(id)).length >= 1, "retried async write must persist at least 1 ref");
+        assert.ok(refsAfterTurn1 >= 1);
+
+        // Turn 2: same-length steady turn (header unchanged, title unchanged) with 1-shot async write failure.
+        // Reverting shadow.record() on async backend to return true would skip ingestRowsNow and fail here.
+        const beforeTurn2 = attempts;
+        failNext = true;
+        await runTurn("async steady probe BBBB");
+        const deadline = Date.now() + 5000;
+        let refsAfterTurn2 = 0;
+        while (Date.now() < deadline) {
+            refsAfterTurn2 = (await realBackend.getRefs(id)).length;
+            if (attempts - beforeTurn2 >= 2 && refsAfterTurn2 > refsAfterTurn1) break;
+            await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.ok(attempts - beforeTurn2 >= 2, `steady-state async write failure must retry, got turn2 attempts=${attempts - beforeTurn2}`);
+        assert.ok(refsAfterTurn2 > refsAfterTurn1, `retried async write must persist new turn-2 ref (${refsAfterTurn2} vs ${refsAfterTurn1})`);
+    } finally {
+        socket.destroy();
+        store.cancelAll();
+        await store.closeQuietlyAsync();
+        rmrf(dir);
+    }
+});
+
+test("prepareResponses: healthy async StorageBackend writes 7 times across 3 turns (no extra scheduled saves)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-codex-async-healthy-"));
+    const realBackend = await openBackend("sqlite", path.join(dir, "index.db"));
+    let attempts = 0;
+    const wrappedBackend = new Proxy(realBackend, {
+        get(target, prop, receiver) {
+            if (prop === "ingestSession") {
+                return async (...args: Parameters<typeof target.ingestSession>) => {
+                    attempts++;
+                    return target.ingestSession(...args);
+                };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+        },
+    });
+    const shadow = UnifiedShadow.fromBackend("full", wrappedBackend, recordToLegacyView);
+    const store = new SessionStore({ dir, debounceMs: 10, enabled: true, shadow });
+    _setStoreForTest(store);
+    const socket = new net.Socket();
+    try {
+        const opts = makeOpts();
+        const core = createCore();
+        const id = "codex-async-healthy-7";
+        const session = createSession(id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:1" });
+        const runTurn = async (text: string) => {
+            const req = new http.IncomingMessage(socket);
+            req.headers = { "session-id": id, "user-agent": "codex_exec/0.180.0" };
+            await prepareResponses(
+                { model: "gpt-5.2", stream: true, input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] },
+                req, opts, core, opts.kernelConfig, defaultPrompts, {}, () => {},
+                session, { value: id, source: "header", clientProvided: true },
+                false, "http://127.0.0.1:1", 200_000, undefined, false,
+            );
+            await new Promise((r) => setTimeout(r, 80));
+        };
+
+        await runTurn("first async title");
+        await runTurn("second async turn");
+        await runTurn("third async turn");
+        assert.equal(attempts, 7, `healthy 3-turn async path must match baseline 7 writes, got ${attempts}`);
+        const row = await realBackend.getSessionRow(id);
+        assert.ok(row && JSON.parse(row.metaJson).title === "first async title");
+        assert.ok((await realBackend.getRefs(id)).length >= 3);
     } finally {
         socket.destroy();
         store.cancelAll();

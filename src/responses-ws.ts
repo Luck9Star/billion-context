@@ -990,6 +990,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     private active?: ResponsesWsResponse;
     private busy = false;
     private probeTerminal = false;
+    private probeInterrupted = false;
     private queuedNext?: Buffer;
 
     constructor(private readonly context: WsBridgeContext) {
@@ -1034,6 +1035,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                 const sent = this.transport.sendInterrupt(responseId, frameText);
                 if (sent.ok) {
                     if (this.active) this.active.interrupted = true;
+                    else this.probeInterrupted = true;
                     this.context.log("debug", `client control frame forwarded while busy type=${frameType} response_id=${responseId}`);
                     return;
                 }
@@ -1139,9 +1141,11 @@ export class ResponsesWsSession implements WsBridgeSession {
         // tools and compression prompts into a no-generation request is pure
         // byte inflation. Forward verbatim on the upstream transport.
         if (Array.isArray(body.input) && body.input.length === 0 && body.generate === false) {
+            this.probeInterrupted = false;
             void (async () => {
                 const sendFrame = (payload: string): void => { if (peer.readyState === WebSocket.OPEN) peer.send(payload); };
                 let sawTerminal = false;
+                let probeCompleted: JsonObject | undefined;
                 try {
                     const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: JSON.stringify(body) });
                     if (response.body === null) {
@@ -1152,6 +1156,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                             sendFrame(text || errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
                             return;
                         }
+                        if (this.probeInterrupted) this.history.clear();
                         this.probeTerminal = true;
                         sendFrame(text);
                         return;
@@ -1175,13 +1180,13 @@ export class ResponsesWsSession implements WsBridgeSession {
                             let frame: unknown;
                             try { frame = JSON.parse(payload); } catch { continue; }
                             if (!object(frame)) continue;
+                            if (frame.type === "response.interrupt.accepted" || frame.type === "response.interrupt.failed") {
+                                this.probeInterrupted = true;
+                            }
                             if (["response.completed", "response.failed", "response.incomplete", "error"].includes(String(frame.type))) {
                                 sawTerminal = true;
                                 this.probeTerminal = true;
-                                // #3342: even a no-generation warmup must establish a usable
-                                // client checkpoint, so a later previous_response_id
-                                // continuation resolves instead of throwing not_found.
-                                if (frame.type === "response.completed" && object(frame.response)) this.history.commit(body, frame.response);
+                                if (frame.type === "response.completed" && object(frame.response)) probeCompleted = frame.response;
                             }
                         }
                         if (done) break;
@@ -1192,6 +1197,14 @@ export class ResponsesWsSession implements WsBridgeSession {
                         sendFrame(response.ok
                             ? errorFrame("incomplete_response", "Warmup ended without a terminal event", 502)
                             : errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
+                    } else if (this.probeInterrupted) {
+                        this.history.clear();
+                        this.context.log("debug", "client checkpoint reset reason=probe-interrupt");
+                    } else if (probeCompleted) {
+                        // #3342: even a no-generation warmup must establish a usable
+                        // client checkpoint, so a later previous_response_id
+                        // continuation resolves instead of throwing not_found.
+                        this.history.commit(body, probeCompleted);
                     }
                 } catch {
                     this.history.clear();
@@ -1201,6 +1214,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                 } finally {
                     this.active = undefined;
                     this.probeTerminal = false;
+                    this.probeInterrupted = false;
                     this.busy = false;
                     this.drainQueuedNext();
                 }
@@ -1254,6 +1268,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             } finally {
                 this.active = undefined;
                 this.probeTerminal = false;
+                this.probeInterrupted = false;
                 this.busy = false;
                 this.drainQueuedNext();
             }
@@ -1264,6 +1279,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}`);
         this.queuedNext = undefined;
         this.probeTerminal = false;
+        this.probeInterrupted = false;
         this.active?.destroy();
         this.transport.close("client-close");
         this.history.clear();
@@ -1273,6 +1289,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     shutdown(reason: string): void {
         this.queuedNext = undefined;
         this.probeTerminal = false;
+        this.probeInterrupted = false;
         this.transport.close(reason);
         this.history.clear();
         this.active?.destroy();

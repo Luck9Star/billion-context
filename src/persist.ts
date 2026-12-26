@@ -3345,7 +3345,7 @@ export class SessionStore {
         }
     }
 
-    private guardedBuild(session: Session, shadowStatus?: { ok: boolean }): () => PersistedSession {
+    private guardedBuild(session: Session, shadowStatus?: { ok: boolean; async?: boolean }): () => PersistedSession {
         // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
         // the kernel write chain may invoke the builder on a later tick than
         // the caller (serialized chains, #2674), and the stamp must describe
@@ -3387,7 +3387,10 @@ export class SessionStore {
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                             : undefined, session.contentStore ?? undefined);
-                    if (shadowStatus) shadowStatus.ok = ok;
+                    if (shadowStatus) {
+                        shadowStatus.ok = ok;
+                        shadowStatus.async = this.shadow.isAsync;
+                    }
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3410,7 +3413,10 @@ export class SessionStore {
             this.convergeToDisk(session, disk);
             if (!this.egressProjectionFrozen(session) && this.shadow) {
                 const ok = this.shadow.record(disk);
-                if (shadowStatus) shadowStatus.ok = ok;
+                if (shadowStatus) {
+                    shadowStatus.ok = ok;
+                    shadowStatus.async = this.shadow.isAsync;
+                }
             }
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
@@ -3632,7 +3638,7 @@ export class SessionStore {
                 hostTitle: typeof meta.hostTitle === "string" ? meta.hostTitle : null,
                 namespace: typeof metadata.pluginAgent === "string" && metadata.pluginAgent ? metadata.pluginAgent : "proxy",
                 origin: typeof meta.upstreamOrigin === "string" ? meta.upstreamOrigin : null,
-                updatedAt: session.lastSeen,
+                updatedAt: Math.max(session.lastSeen, Date.now()),
                 metaJson: JSON.stringify(meta),
                 statsJson: JSON.stringify(stats),
                 metadataJson: JSON.stringify(metadata),
@@ -3986,7 +3992,7 @@ export class SessionStore {
         await this.writeNowInternal(session);
     }
 
-    private async writeNowInternal(session: Session): Promise<boolean> {
+    private async writeNowInternal(session: Session): Promise<{ ok: boolean; async: boolean }> {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
         if (!this.saveContentStore(session)) {
             // #6793-review: see scheduleSave — the arm is useless without a
@@ -3994,7 +4000,7 @@ export class SessionStore {
             this.durabilityArms.delete(session.id);
             throw new Error(`Originals were not saved for ${session.id}`);
         }
-        const shadowStatus = { ok: true };
+        const shadowStatus = { ok: true, async: false };
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
             if (frozen) this.noteFrozenSkip(session.id, "writeNow");
@@ -4023,7 +4029,7 @@ export class SessionStore {
                 // holds the same bytes on disk.
                 this.lastSaveLanded.set(session.id, true);
             }
-            return shadowStatus.ok;
+            return shadowStatus;
         }
         // #6793-review: full-build path (store.writeNow) never consults the
         // durability arm — clear it so it cannot pin state after eviction.
@@ -4047,7 +4053,7 @@ export class SessionStore {
         this.dropResidentMetadata(session);
         this.dropResidentContentStore(session);
         this.drainFlushWaiters(session.id, true);
-        return shadowStatus.ok;
+        return shadowStatus;
     }
 
     /** #5874 P2-final: the IN-REQUEST snapshot application — persist the
@@ -4070,18 +4076,18 @@ export class SessionStore {
      *  distinguish "already saved" from "new state since").
      *  @returns { ok: write landed, epoch: revisionEpoch captured BEFORE the
      *  write (compare against session.revisionEpoch afterwards). */
-    async flushSessionNow(session: Session): Promise<{ ok: boolean; epoch: number | undefined }> {
+    async flushSessionNow(session: Session): Promise<{ ok: boolean; epoch: number | undefined; syncDurable?: boolean }> {
         const epoch = session.revisionEpoch;
-        let shadowOk = true;
+        let shadowStatus = { ok: true, async: false };
         try {
-            shadowOk = await this.writeNowInternal(session);
+            shadowStatus = await this.writeNowInternal(session);
         } catch (err) {
             this.log("warn", `[persist] ${session.id}: in-request snapshot flush failed (round stays on the legacy egress path): ${String(err).slice(0, 200)}`);
-            return { ok: false, epoch };
+            return { ok: false, epoch, syncDurable: false };
         }
-        if (!shadowOk) {
+        if (!shadowStatus.ok && !shadowStatus.async) {
             this.scheduleSave(session);
-            return { ok: false, epoch };
+            return { ok: false, epoch, syncDurable: false };
         }
         if ((session.revisionEpoch ?? 0) !== (epoch ?? 0)) {
             // Newer mutation landed during the chain-run window — keep the
@@ -4098,15 +4104,15 @@ export class SessionStore {
             this.writerOffPending.delete(session.id);
             this.runIdleSpillIfIdle(session.id);
         }
-        return { ok: true, epoch };
+        return { ok: true, epoch, syncDurable: shadowStatus.ok };
     }
 
     /** #5874 P2-final: lane-facing wrapper — a missing or PARTIAL store (test
      *  stubs that answer only the accessors under test) degrades to "not
      *  flushed" instead of throwing into the lane's kernel-fail catch. */
-    static async flushOrSkip(session: Session): Promise<{ ok: boolean; epoch: number | undefined }> {
+    static async flushOrSkip(session: Session): Promise<{ ok: boolean; epoch: number | undefined; syncDurable?: boolean }> {
         const st = getStore();
-        if (!st || typeof st.flushSessionNow !== "function") return { ok: false, epoch: session.revisionEpoch };
+        if (!st || typeof st.flushSessionNow !== "function") return { ok: false, epoch: session.revisionEpoch, syncDurable: false };
         return st.flushSessionNow(session);
     }
 

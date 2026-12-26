@@ -3586,7 +3586,7 @@ export class UnifiedStore {
                     host_title = @hostTitle,
                     namespace = @namespace,
                     origin = @origin,
-                    updated_at = @updatedAt,
+                    updated_at = MAX(updated_at, @updatedAt),
                     meta_json = @metaJson,
                     stats_json = @statsJson,
                     metadata_json = @metadataJson

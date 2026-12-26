@@ -205,7 +205,7 @@ export async function prepareResponses(
     const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
 
     // #5874 P2-final: flushOrSkip verdict captured after processTurn.
-    let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let snapFlush: { ok: boolean; epoch: number | undefined; syncDurable?: boolean } | undefined;
     let flushSnapshot: {
         lastMessages: Session["lastMessages"];
         totalBlocks: number;
@@ -1024,10 +1024,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         snapFlush?.ok === true &&
         (session.revisionEpoch ?? 0) === (snapFlush.epoch ?? 0) &&
         !postFlushStructuralMutated;
-    const headerSynced = baseFlushed && (!headerMutated || (getStore().syncHeaderNow?.(session) ?? false));
+    const canSkipIngest = baseFlushed && snapFlush?.syncDurable !== false;
+    const headerSynced = canSkipIngest && (!headerMutated || (getStore().syncHeaderNow?.(session) ?? false));
     if (!headerSynced) {
         getStore().ingestRowsNow(session);
-        markDirty(session);
+        if (!baseFlushed || (canSkipIngest && headerMutated)) markDirty(session);
     }
     // #564/#2627: ONE serialization of the outbound body. The same string is
     // both what we send and what the separator manifest binds to, so the claims
