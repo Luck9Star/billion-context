@@ -966,6 +966,7 @@ test("Responses WS interrupt: handles ack orders, .failed ack, wrong/missing ack
         assert.ok(events.some(e => e.type === "response.interrupt.accepted" && e.response_id === respId), JSON.stringify(events));
         assert.equal(completed(events).id, respId);
 
+        const rowsBeforeCont = f.rows.length;
         const rejectedCont = await f.turn([user("continue interrupted")], respId);
         assert.equal(rejectedCont.at(-1)?.type, "error");
         assert.equal((rejectedCont.at(-1)?.error as Item).code, "previous_response_not_found");
@@ -973,8 +974,9 @@ test("Responses WS interrupt: handles ack orders, .failed ack, wrong/missing ack
         f.setTerminalMode("completed");
         const cleanNext = completed(await f.turn([user("clean after interrupt")]));
         assert.equal(cleanNext.status, "completed");
-        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must have been reset on interrupted turn");
-        assert.ok(!JSON.stringify(f.rows.at(-1)?.full).includes("stale-incomplete-output"), "stale incomplete output must not be replayed on the next turn");
+        assert.equal(f.rows.length, rowsBeforeCont + 1, "from old-id continuation through clean full turn must add exactly 1 upstream request (no fallback retry)");
+        assert.equal(f.rows[rowsBeforeCont].request.previous_response_id, undefined, "upstream checkpoint must have been reset on interrupted turn");
+        assert.ok(!JSON.stringify(f.rows[rowsBeforeCont].full).includes("stale-incomplete-output"), "stale incomplete output must not be replayed on the next turn");
     } finally { await f.close(); }
 });
 
@@ -1002,14 +1004,16 @@ test("Responses WS warmup probe (generate:false): accepted, failed, and timed-ou
         let events = await probe;
         assert.ok(events.some(e => e.type === "response.interrupt.accepted" && e.response_id === respId), JSON.stringify(events));
         const acceptedText = (((completed(events).output as Item[])[0]?.content as Item[] | undefined)?.[0]?.text as string | undefined) ?? "";
+        const rowsBeforeWarmupCont = f.rows.length;
         let cont = await f.turn([user("after accepted warmup")], respId);
         assert.equal(cont.at(-1)?.type, "error");
         assert.equal((cont.at(-1)?.error as Item).code, "previous_response_not_found");
         f.setTerminalMode("completed");
         const fullAfterAcc = completed(await f.turn([user("fresh after accepted warmup")]));
         assert.equal(fullAfterAcc.status, "completed");
-        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined);
-        if (acceptedText) assert.ok(!JSON.stringify(f.rows.at(-1)?.full).includes(acceptedText));
+        assert.equal(f.rows.length, rowsBeforeWarmupCont + 1, "from old-id continuation through fresh warmup turn must add exactly 1 upstream request (no fallback retry)");
+        assert.equal(f.rows[rowsBeforeWarmupCont].request.previous_response_id, undefined);
+        if (acceptedText) assert.ok(!JSON.stringify(f.rows[rowsBeforeWarmupCont].full).includes(acceptedText));
 
         // 2. Failed interrupt on warmup probe.
         f.setTerminalMode("hold");
@@ -1111,9 +1115,11 @@ test("ResponsesWsUpstream direct: .failed settles promptly and interrupted turns
 
         // Turn 2 sends EXACT matching prefix of Turn 1 — must stay mode=full (previous_response_id undefined).
         f.setTerminalMode("completed");
+        const rowsBeforeT2 = f.rows.length;
         const t2Input = [...t1Input, t1.lastItem, user("u2")];
         const t2 = await sendAndDrain(t2Input);
-        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must reset after .failed interrupt");
+        assert.equal(f.rows.length, rowsBeforeT2 + 1, ".failed interrupt must send exactly 1 direct full request without previous_response_not_found retry");
+        assert.equal(f.rows[rowsBeforeT2].request.previous_response_id, undefined, "upstream checkpoint must reset after .failed interrupt");
         assert.ok(t2.lastItem);
 
         // Positive control: Turn 3 with exact matching prefix of healthy Turn 2 MUST send delta.
@@ -1129,9 +1135,11 @@ test("ResponsesWsUpstream direct: .failed settles promptly and interrupted turns
         assert.ok(t4.events.some(e => e.type === "response.interrupt.accepted" && e.response_id === t4.respId));
         assert.ok(t4.lastItem);
         f.setTerminalMode("completed");
+        const rowsBeforeT5 = f.rows.length;
         const t5Input = [...t4Input, t4.lastItem, user("u5")];
         await sendAndDrain(t5Input);
-        assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must reset after accepted interrupt");
+        assert.equal(f.rows.length, rowsBeforeT5 + 1, "accepted interrupt must send exactly 1 direct full request without previous_response_not_found retry");
+        assert.equal(f.rows[rowsBeforeT5].request.previous_response_id, undefined, "upstream checkpoint must reset after accepted interrupt");
 
         // Case 3 (D upstream on interrupt timeout).
         _setWsInterruptAckTimeoutForTest(40);
@@ -1142,9 +1150,11 @@ test("ResponsesWsUpstream direct: .failed settles promptly and interrupted turns
             const t6 = await sendAndDrain(t6Input, true);
             assert.ok(t6.lastItem);
             f.setTerminalMode("completed");
+            const rowsBeforeT7 = f.rows.length;
             const t7Input = [...t6Input, t6.lastItem, user("u7")];
             await sendAndDrain(t7Input);
-            assert.equal(f.rows.at(-1)?.request.previous_response_id, undefined, "upstream checkpoint must reset after interrupt timeout");
+            assert.equal(f.rows.length, rowsBeforeT7 + 1, "interrupt timeout must send exactly 1 direct full request without previous_response_not_found retry");
+            assert.equal(f.rows[rowsBeforeT7].request.previous_response_id, undefined, "upstream checkpoint must reset after interrupt timeout");
         } finally {
             _setWsInterruptAckTimeoutForTest(undefined);
         }

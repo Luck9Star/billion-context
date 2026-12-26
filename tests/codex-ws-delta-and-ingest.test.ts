@@ -401,31 +401,48 @@ test("prepareResponses: async StorageBackend first-write failure on steady turn 
             );
         };
 
-        // Turn 1: warm up steady state (title + stats/metadata settled).
+        // Turn 1: warm up title + initial localInputEstimate/systemPromptTokens.
         await runTurn("async steady probe AAAA");
-        const settleDeadline = Date.now() + 5000;
+        const settleDeadline1 = Date.now() + 5000;
         let refsAfterTurn1 = 0;
-        while (Date.now() < settleDeadline) {
+        while (Date.now() < settleDeadline1) {
             refsAfterTurn1 = (await realBackend.getRefs(id)).length;
             if (refsAfterTurn1 >= 1 && attempts >= 2) break;
             await new Promise((r) => setTimeout(r, 15));
         }
         assert.ok(refsAfterTurn1 >= 1);
 
-        // Turn 2: same-length steady turn (header unchanged, title unchanged) with 1-shot async write failure.
-        // Reverting shadow.record() on async backend to return true would skip ingestRowsNow and fail here.
+        // Turn 2 (healthy): stabilize stats (e.g. contextTokens 0 -> 23) so Turn 3 is true steady state.
         const beforeTurn2 = attempts;
-        failNext = true;
         await runTurn("async steady probe BBBB");
-        const deadline = Date.now() + 5000;
+        const settleDeadline2 = Date.now() + 5000;
         let refsAfterTurn2 = 0;
-        while (Date.now() < deadline) {
+        while (Date.now() < settleDeadline2) {
             refsAfterTurn2 = (await realBackend.getRefs(id)).length;
             if (attempts - beforeTurn2 >= 2 && refsAfterTurn2 > refsAfterTurn1) break;
             await new Promise((r) => setTimeout(r, 15));
         }
-        assert.ok(attempts - beforeTurn2 >= 2, `steady-state async write failure must retry, got turn2 attempts=${attempts - beforeTurn2}`);
-        assert.ok(refsAfterTurn2 > refsAfterTurn1, `retried async write must persist new turn-2 ref (${refsAfterTurn2} vs ${refsAfterTurn1})`);
+        assert.ok(refsAfterTurn2 > refsAfterTurn1);
+        assert.ok(session.stats.contextTokens > 0, `expected stabilized contextTokens > 0, got ${session.stats.contextTokens}`);
+        const statsBeforeTurn3 = JSON.stringify({ ...session.stats, requests: 0 });
+        const metaBeforeTurn3 = JSON.stringify(session.metadata);
+
+        // Turn 3: true steady-state (stats excl. pre-flush requests + metadata + title unchanged) with 1-shot async write failure.
+        // Reverting prepare-responses.ts syncDurable check to parent logic skips ingestRowsNow and fails here.
+        const beforeTurn3 = attempts;
+        failNext = true;
+        await runTurn("async steady probe CCCC");
+        assert.equal(JSON.stringify({ ...session.stats, requests: 0 }), statsBeforeTurn3, "turn 3 must be true steady state (stats unchanged)");
+        assert.equal(JSON.stringify(session.metadata), metaBeforeTurn3, "turn 3 must be true steady state (metadata unchanged)");
+        const deadline = Date.now() + 1500;
+        let refsAfterTurn3 = 0;
+        while (Date.now() < deadline) {
+            refsAfterTurn3 = (await realBackend.getRefs(id)).length;
+            if (attempts - beforeTurn3 >= 2 && refsAfterTurn3 > refsAfterTurn2) break;
+            await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.ok(attempts - beforeTurn3 >= 2, `steady-state async write failure must retry, got turn3 attempts=${attempts - beforeTurn3}`);
+        assert.ok(refsAfterTurn3 > refsAfterTurn2, `retried async write must persist new turn-3 ref (${refsAfterTurn3} vs ${refsAfterTurn2})`);
     } finally {
         socket.destroy();
         store.cancelAll();
