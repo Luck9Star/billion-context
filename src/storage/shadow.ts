@@ -656,6 +656,9 @@ export class UnifiedShadow {
     // diagnostics widened for network backends); runtime-status reads that.
 
     /** Ingest + verify one committed record. Never throws.
+     *  Returns true only when a synchronous unified write committed; returns
+     *  false on failure or unawaited async enqueue (enqueueing is not proof
+     *  of persistence).
      *
      *  `rawTail` (#2960 ⑤): the live in-memory conversation tail when the
      *  caller has one. The envelope persists only a pruned+truncated view of
@@ -668,7 +671,9 @@ export class UnifiedShadow {
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
             this.enqueueAsyncRecord(record, rawTail, liveCcr);
-            return true;
+            // Enqueueing is not proof of persistence: callers that dedup retries
+            // must not treat an unawaited async enqueue as a confirmed write.
+            return false;
         }
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
@@ -1518,6 +1523,16 @@ export class UnifiedShadow {
     listKv(namespace?: string, keyPrefix?: string): { namespace: string; key: string; value: unknown; updatedAt: number }[] {
         if (this.sync === null) return [];
         return this.sync.listKv(namespace, keyPrefix);
+    }
+
+    updateSessionHeader(header: Parameters<UnifiedStore["updateSessionHeader"]>[0]): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.updateSessionHeader(header);
+        } catch (err) {
+            this.noteIngestFailure(err, "update-session-header", header.sessionId);
+            return false;
+        }
     }
 
     deleteKv(namespace: string, key?: string): number {

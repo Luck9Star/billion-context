@@ -52,6 +52,14 @@ export function canonicalize(value: unknown): unknown {
  */
 export const DIGEST_SKIPPED_KEYS: Readonly<Record<string, true>> = { storageMode: true, tailGaps: true };
 
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+    if (key === "__proto__") {
+        Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+        target[key] = value;
+    }
+}
+
 function canonicalizeWithContext(value: unknown, key: string | undefined): unknown {
     if (Array.isArray(value)) return value.map((v) => canonicalizeWithContext(v, undefined));
     if (value instanceof Map) return { __map__: [...value.entries()].map(([k, v]) => [k, canonicalizeWithContext(v, undefined)]) };
@@ -68,11 +76,7 @@ function canonicalizeWithContext(value: unknown, key: string | undefined): unkno
             // hasOwn, not `in` — a "__proto__" key must not read as skipped.
             if (Object.hasOwn(DIGEST_SKIPPED_KEYS, k)) continue;
             const normalized = canonicalizeWithContext(v, k);
-            if (k === "__proto__") {
-                Object.defineProperty(out, k, { value: normalized, enumerable: true, writable: true, configurable: true });
-            } else {
-                out[k] = normalized;
-            }
+            setOwnProperty(out, k, normalized);
         }
         return out;
     }
@@ -203,7 +207,7 @@ function stripKeysIfPlainObject(value: unknown, keys: ReadonlySet<string>): { ch
     let kept = 0;
     for (const [k, v] of Object.entries(obj)) {
         if (!keys.has(k)) {
-            out[k] = v;
+            setOwnProperty(out, k, v);
             kept++;
         }
     }
@@ -216,8 +220,8 @@ function stripKeysIfPlainObject(value: unknown, keys: ReadonlySet<string>): { ch
 export function normalizeResponsesItemVolatileMetadata(item: unknown): unknown {
     if (!item || typeof item !== "object" || Array.isArray(item)) return item;
     const obj = item as Record<string, unknown>;
-    const meta = stripKeysIfPlainObject(obj.metadata, ITEM_METADATA_VOLATILE_KEYS);
-    const pass = stripKeysIfPlainObject(obj.internal_chat_message_metadata_passthrough, ITEM_PASSTHROUGH_VOLATILE_KEYS);
+    const meta = stripKeysIfPlainObject(Object.hasOwn(obj, "metadata") ? obj.metadata : undefined, ITEM_METADATA_VOLATILE_KEYS);
+    const pass = stripKeysIfPlainObject(Object.hasOwn(obj, "internal_chat_message_metadata_passthrough") ? obj.internal_chat_message_metadata_passthrough : undefined, ITEM_PASSTHROUGH_VOLATILE_KEYS);
     if (!meta.changed && !pass.changed) return item;
     const out: Record<string, unknown> = { ...obj };
     if (meta.changed) {

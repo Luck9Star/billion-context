@@ -206,7 +206,21 @@ export async function prepareResponses(
 
     // #5874 P2-final: flushOrSkip verdict captured after processTurn.
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
-    let flushSnapshot: { title: string | undefined; metaFp: string | null; activeBlocks: number; deadRefs: number } | undefined;
+    let flushSnapshot: {
+        lastMessages: Session["lastMessages"];
+        totalBlocks: number;
+        activeBlocks: number;
+        deadRefs: number;
+        nextBlockId: number;
+        nextRunId: number;
+        requests: number;
+        publicForkReceipt: unknown;
+        publicSnapshotRetained: unknown;
+        egressAuthority: unknown;
+        metaFp: string | null;
+        statsFp: string | null;
+        metadataFp: string | null;
+    } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
@@ -531,12 +545,21 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
         snapFlush = await SessionStore.flushOrSkip(session);
-        const safeMetaFp = (m: unknown): string | null => { try { return JSON.stringify(m); } catch { return null; } };
+        const safeFp = (v: unknown): string | null => { try { return JSON.stringify(v); } catch { return null; } };
         flushSnapshot = {
-            title: session.meta.title,
-            metaFp: safeMetaFp(session.metadata),
+            lastMessages: session.lastMessages,
+            totalBlocks: session.state.blocks.length,
             activeBlocks: session.state.blocks.filter((b) => b.active).length,
             deadRefs: session.state.deadRefs?.length ?? 0,
+            nextBlockId: session.state.nextBlockId,
+            nextRunId: session.state.nextRunId,
+            requests: session.stats.requests,
+            publicForkReceipt: session.metadata.publicForkReceipt,
+            publicSnapshotRetained: session.metadata.publicSnapshotRetained,
+            egressAuthority: session.metadata.egressAuthority,
+            metaFp: safeFp(session.meta),
+            statsFp: safeFp(session.stats),
+            metadataFp: safeFp(session.metadata),
         };
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -964,23 +987,45 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const responsesPairOrigin = billingUpstream ?? upstreamOrigin;
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
-    // #3397 / #5874 P2-final: skip the duplicate synchronous ingest and markDirty
-    // only when the in-request snapshot flush genuinely landed in unified storage
-    // and neither revisionEpoch nor persisted fields mutated afterwards.
-    const curMetaFp = flushSnapshot ? (() => { try { return JSON.stringify(session.metadata); } catch { return null; } })() : null;
-    const postFlushMutated =
+    // #3397 / #5874 P2-final: skip the duplicate synchronous full ingest only
+    // when snapFlush confirmed durable SQLite persistence and no structural
+    // state mutated afterwards. When only meta/stats/metadata changed (e.g.
+    // contextTokens / localInputEstimate / systemPromptTokens), sync the
+    // sessions header row directly so stats and metadata still land in DB;
+    // any failure or structural mutation falls back to full ingestRowsNow.
+    const safePostFp = (v: unknown): string | null => { try { return JSON.stringify(v); } catch { return null; } };
+    const curMetaFp = flushSnapshot ? safePostFp(session.meta) : null;
+    const curStatsFp = flushSnapshot ? safePostFp(session.stats) : null;
+    const curMetadataFp = flushSnapshot ? safePostFp(session.metadata) : null;
+    const postFlushStructuralMutated =
         flushSnapshot === undefined ||
-        session.meta.title !== flushSnapshot.title ||
-        flushSnapshot.metaFp === null ||
-        curMetaFp === null ||
-        curMetaFp !== flushSnapshot.metaFp ||
+        session.lastMessages !== flushSnapshot.lastMessages ||
+        session.state.blocks.length !== flushSnapshot.totalBlocks ||
         session.state.blocks.filter((b) => b.active).length !== flushSnapshot.activeBlocks ||
-        (session.state.deadRefs?.length ?? 0) !== flushSnapshot.deadRefs;
-    const alreadyFlushed =
+        (session.state.deadRefs?.length ?? 0) !== flushSnapshot.deadRefs ||
+        session.state.nextBlockId !== flushSnapshot.nextBlockId ||
+        session.state.nextRunId !== flushSnapshot.nextRunId ||
+        session.stats.requests !== flushSnapshot.requests ||
+        session.decompositionLog !== undefined ||
+        session.contentStoreDirty === true ||
+        session.pendingLedgerAlign !== undefined ||
+        session.metadata.publicForkReceipt !== flushSnapshot.publicForkReceipt ||
+        session.metadata.publicSnapshotRetained !== flushSnapshot.publicSnapshotRetained ||
+        session.metadata.egressAuthority !== flushSnapshot.egressAuthority ||
+        flushSnapshot.metaFp === null || curMetaFp === null ||
+        flushSnapshot.statsFp === null || curStatsFp === null ||
+        flushSnapshot.metadataFp === null || curMetadataFp === null;
+    const headerMutated = flushSnapshot !== undefined && !postFlushStructuralMutated && (
+        curMetaFp !== flushSnapshot.metaFp ||
+        curStatsFp !== flushSnapshot.statsFp ||
+        curMetadataFp !== flushSnapshot.metadataFp
+    );
+    const baseFlushed =
         snapFlush?.ok === true &&
         (session.revisionEpoch ?? 0) === (snapFlush.epoch ?? 0) &&
-        !postFlushMutated;
-    if (!alreadyFlushed) {
+        !postFlushStructuralMutated;
+    const headerSynced = baseFlushed && (!headerMutated || (getStore().syncHeaderNow?.(session) ?? false));
+    if (!headerSynced) {
         getStore().ingestRowsNow(session);
         markDirty(session);
     }

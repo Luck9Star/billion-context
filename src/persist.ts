@@ -3598,6 +3598,50 @@ export class SessionStore {
         }
     }
 
+    /** Persist post-flush meta/stats/metadata updates to the unified sessions
+     *  row without re-ingesting messages/blocks/refs/CCR. Returns true when
+     *  no unified sync target needs updating (legacy-only / frozen egress) or
+     *  the single-row SQLite update succeeded; returns false on any doubt so
+     *  callers fall back to full ingestRowsNow + markDirty. */
+    syncHeaderNow(session: Session): boolean {
+        if (!this.shadow) return true;
+        if (this.egressProjectionFrozen(session)) return true;
+        if (isDroppedMetadata(session.metadata)) return false;
+        const own = this.ownCommit.get(session.id);
+        if (own && (session.stats.requests ?? 0) !== own.requests) return false;
+        try {
+            const observation = currentContextObservation(session);
+            const stats = {
+                ...session.stats,
+                ...(observation ? { contextTokens: observation.tokens, contextTokensSource: observation.source } : {}),
+            };
+            const meta = { ...session.meta };
+            const metadata: Record<string, unknown> = {
+                ...session.metadata,
+                biliVersion: VERSION,
+                storageMode: this.liveStorageStamp,
+            };
+            return this.shadow.updateSessionHeader({
+                sessionId: session.id,
+                parentSessionId: typeof metadata.derivedFromSessionId === "string" && metadata.derivedFromSessionId.length > 0
+                    ? metadata.derivedFromSessionId
+                    : null,
+                protocol: typeof meta.protocol === "string" ? meta.protocol : null,
+                label: typeof meta.label === "string" ? meta.label : null,
+                title: typeof meta.title === "string" ? meta.title : null,
+                hostTitle: typeof meta.hostTitle === "string" ? meta.hostTitle : null,
+                namespace: typeof metadata.pluginAgent === "string" && metadata.pluginAgent ? metadata.pluginAgent : "proxy",
+                origin: typeof meta.upstreamOrigin === "string" ? meta.upstreamOrigin : null,
+                updatedAt: session.lastSeen,
+                metaJson: JSON.stringify(meta),
+                statsJson: JSON.stringify(stats),
+                metadataJson: JSON.stringify(metadata),
+            });
+        } catch {
+            return false;
+        }
+    }
+
     /** #6780 P0: record that `record` (just ingested by ingestRowsNow) is
      *  exactly the session's current state, so the writer-off coalesced
      *  build armed by this tick's prepare markDirty can skip its duplicate

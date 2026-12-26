@@ -3559,6 +3559,43 @@ export class UnifiedStore {
      *  the stored prefix no longer matches the record of truth — without it
      *  every same-length save would re-take the unverified empty delta
      *  against a stale watermark and the divergence would be permanent. */
+    /** Single-row indexed header update (meta / stats / metadata + scalar
+     *  projections) without touching messages/blocks/refs/ccr/watermark.
+     *  Returns true iff the existing sessions row was updated. */
+    updateSessionHeader(header: {
+        sessionId: string;
+        parentSessionId: string | null;
+        protocol: string | null;
+        label: string | null;
+        title: string | null;
+        hostTitle: string | null;
+        namespace: string;
+        origin: string | null;
+        updatedAt: number;
+        metaJson: string;
+        statsJson: string;
+        metadataJson: string;
+    }): boolean {
+        const res = this.db
+            .prepare(
+                `UPDATE sessions SET
+                    parent_session_id = COALESCE(sessions.parent_session_id, @parentSessionId),
+                    protocol = @protocol,
+                    label = @label,
+                    title = @title,
+                    host_title = @hostTitle,
+                    namespace = @namespace,
+                    origin = @origin,
+                    updated_at = @updatedAt,
+                    meta_json = @metaJson,
+                    stats_json = @statsJson,
+                    metadata_json = @metadataJson
+                 WHERE session_id = @sessionId`,
+            )
+            .run(header);
+        return res.changes === 1;
+    }
+
     clearIngestWatermark(sessionId: string): void {
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
     }

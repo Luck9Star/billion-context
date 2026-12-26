@@ -10,10 +10,13 @@ import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp
 import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { prepareResponses } from "../src/server/prepare-responses.ts";
 import { createSession, type Session } from "../src/session.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, recordToLegacyView } from "../src/persist.ts";
 import { sessionResidentMaxBytes } from "../src/knobs.ts";
 import { UnifiedShadow, describeViewDivergence } from "../src/storage/shadow.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+import { openBackend } from "../src/storage/backend.ts";
+import { normalizeResponsesItemVolatileMetadata } from "../src/storage/canonical.ts";
+import { ResponsesWsHistory } from "../src/responses-ws.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -126,7 +129,7 @@ test("prepareResponses: skips duplicate ingestRowsNow when snapFlush already per
     assert.equal(advanced.scheduleCalls, 1, "revision bump during flush window must markDirty");
 });
 
-test("prepareResponses: SQLite first-write failure keeps retry, turn 1 persists title, turn 2 dedups", async () => {
+test("prepareResponses: unmasked SQLite failure retries, healthy turn syncs header stats/metadata, header failure falls back", async () => {
     const prevMode = process.env.BILI_STORAGE_UNIFIED;
     const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
     process.env.BILI_STORAGE_UNIFIED = "full";
@@ -135,14 +138,36 @@ test("prepareResponses: SQLite first-write failure keeps retry, turn 1 persists 
     const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
     _setStoreForTest(store);
     try {
-        const shadow = (store as unknown as { shadow?: { sync?: { ingestSession: (...args: unknown[]) => unknown } } }).shadow;
+        const shadow = (store as unknown as {
+            shadow?: {
+                sync?: {
+                    ingestSession: (...args: unknown[]) => unknown;
+                    updateSessionHeader: (...args: unknown[]) => boolean;
+                };
+            };
+        }).shadow;
         assert.ok(shadow?.sync, "unified full store must expose shadow.sync");
         const origIngest = shadow.sync.ingestSession.bind(shadow.sync);
-        let calls = 0;
+        const origUpdateHeader = shadow.sync.updateSessionHeader.bind(shadow.sync);
+        let failNextIngest = false;
+        let failNextHeader = false;
+        let ingestCalls = 0;
+        let headerCalls = 0;
         shadow.sync.ingestSession = (...args: unknown[]) => {
-            calls++;
-            if (calls === 1) throw new Error("simulated sqlite write failure");
+            ingestCalls++;
+            if (failNextIngest) {
+                failNextIngest = false;
+                throw new Error("simulated sqlite write failure");
+            }
             return origIngest(...args);
+        };
+        shadow.sync.updateSessionHeader = (...args: unknown[]) => {
+            headerCalls++;
+            if (failNextHeader) {
+                failNextHeader = false;
+                throw new Error("simulated sqlite header update failure");
+            }
+            return origUpdateHeader(...args);
         };
         const origIngestRowsNow = store.ingestRowsNow.bind(store);
         let ingestRowsCalls = 0;
@@ -155,6 +180,7 @@ test("prepareResponses: SQLite first-write failure keeps retry, turn 1 persists 
         const core = createCore();
         const id = "codex-real-flush-retry";
         const session = createSession(id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:1" });
+        session.meta.title = "stable title";
         const socket = new net.Socket();
         const runTurn = async (text: string) => {
             const req = new http.IncomingMessage(socket);
@@ -166,26 +192,59 @@ test("prepareResponses: SQLite first-write failure keeps retry, turn 1 persists 
                 false, "http://127.0.0.1:1", 200_000, undefined, false,
             );
         };
-        try {
-            // Turn 1: snapFlush's SQLite write fails once; ingestRowsNow MUST retry and persist rows + derived title.
-            await runTurn("first prompt title seed");
-            assert.equal(ingestRowsCalls, 1, "SQLite failure in snapFlush must trigger ingestRowsNow retry");
-            assert.ok(calls >= 2, "underlying ingestSession must have been retried");
+        const readDb = () => {
             const db = UnifiedStore.open(path.join(dir, "index.db"));
             try {
-                assert.ok(db.getRefs(id).length >= 1, "retry must persist refs to SQLite");
                 const row = db.getSessionRow(id);
-                assert.ok(row && JSON.parse(row.metaJson).title, "turn 1 derived title must be persisted");
+                assert.ok(row, "session row must exist in SQLite");
+                return {
+                    refs: db.getRefs(id).length,
+                    stats: JSON.parse(row.statsJson) as Record<string, unknown>,
+                    metadata: JSON.parse(row.metadataJson) as Record<string, unknown>,
+                };
             } finally {
                 db.close();
             }
+        };
+        try {
+            // Turn 1: clean steady-state seed (title + metadata already persisted before fault injection).
+            await runTurn("seed turn");
+            const afterTurn1 = readDb();
+            assert.ok(afterTurn1.refs >= 1);
 
-            // Turn 2: steady-state with healthy SQLite write and unchanged title/metadata MUST skip duplicate ingestRowsNow.
-            session.meta.title = "stable title";
-            await runTurn("first prompt title seed");
+            // Turn 2: steady-state title is unchanged; ONLY the SQLite first-write failure triggers retry.
             ingestRowsCalls = 0;
-            await runTurn("first prompt title seed");
-            assert.equal(ingestRowsCalls, 0, "healthy steady-state turn must skip duplicate ingestRowsNow");
+            ingestCalls = 0;
+            failNextIngest = true;
+            await runTurn("turn two triggers sqlite failure");
+            assert.equal(ingestRowsCalls, 1, "SQLite failure in snapFlush must trigger ingestRowsNow retry without title change");
+            assert.ok(ingestCalls >= 2, `underlying ingestSession must have been retried, got ${ingestCalls}`);
+            const afterTurn2 = readDb();
+            assert.ok(afterTurn2.refs > afterTurn1.refs, `retry must persist new turn-2 ref (${afterTurn2.refs} vs ${afterTurn1.refs})`);
+
+            // Turn 3: healthy SQLite with much larger prompt updates contextTokens/localInputEstimate/systemPromptTokens
+            // while skipping duplicate full ingestRowsNow via lightweight header sync.
+            ingestRowsCalls = 0;
+            headerCalls = 0;
+            session.stats.contextTokens = 5;
+            await runTurn("L".repeat(8000));
+            assert.equal(ingestRowsCalls, 0, "healthy steady-state turn must skip duplicate full ingestRowsNow");
+            assert.equal(headerCalls, 1, "post-flush stats/metadata change must run updateSessionHeader");
+            const afterTurn3 = readDb();
+            assert.ok(session.stats.contextTokens > 1000, `expected contextTokens > 1000, got ${session.stats.contextTokens}`);
+            assert.equal(afterTurn3.stats.contextTokens, session.stats.contextTokens, "SQLite statsJson.contextTokens must match updated live value");
+            assert.equal(afterTurn3.stats.localInputEstimate, session.stats.localInputEstimate, "SQLite statsJson.localInputEstimate must match updated live value");
+            assert.equal(afterTurn3.metadata.systemPromptTokens, session.metadata.systemPromptTokens, "SQLite metadataJson.systemPromptTokens must match updated live value");
+
+            // Turn 4: updateSessionHeader failure fails closed back to full ingestRowsNow and still persists stats.
+            ingestRowsCalls = 0;
+            headerCalls = 0;
+            failNextHeader = true;
+            await runTurn("M".repeat(12000));
+            assert.equal(headerCalls, 1, "turn 4 must attempt updateSessionHeader");
+            assert.equal(ingestRowsCalls, 1, "failed updateSessionHeader must fall back to full ingestRowsNow");
+            const afterTurn4 = readDb();
+            assert.equal(afterTurn4.stats.contextTokens, session.stats.contextTokens, "fallback full ingest must persist updated contextTokens");
         } finally {
             socket.destroy();
         }
@@ -196,6 +255,119 @@ test("prepareResponses: SQLite first-write failure keeps retry, turn 1 persists 
         process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
         rmrf(dir);
     }
+});
+
+test("prepareResponses: async StorageBackend first-write failure is not treated as durable and retries to persist refs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-codex-async-retry-"));
+    const realBackend = await openBackend("sqlite", path.join(dir, "index.db"));
+    let attempts = 0;
+    const wrappedBackend = new Proxy(realBackend, {
+        get(target, prop, receiver) {
+            if (prop === "ingestSession") {
+                return async (...args: Parameters<typeof target.ingestSession>) => {
+                    attempts++;
+                    if (attempts === 1) throw new Error("simulated async sqlite write failure");
+                    return target.ingestSession(...args);
+                };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+        },
+    });
+    const shadow = UnifiedShadow.fromBackend("full", wrappedBackend, recordToLegacyView);
+    const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true, shadow });
+    _setStoreForTest(store);
+    const socket = new net.Socket();
+    try {
+        const opts = makeOpts();
+        const core = createCore();
+        const id = "codex-async-retry";
+        const session = createSession(id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:1" });
+        session.meta.title = "stable title";
+        const req = new http.IncomingMessage(socket);
+        req.headers = { "session-id": id, "user-agent": "codex_exec/0.180.0" };
+        await prepareResponses(
+            { model: "gpt-5.2", stream: true, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "async retry probe" }] }] },
+            req, opts, core, opts.kernelConfig, defaultPrompts, {}, () => {},
+            session, { value: id, source: "header", clientProvided: true },
+            false, "http://127.0.0.1:1", 200_000, undefined, false,
+        );
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+            if (attempts >= 2 && (await realBackend.getRefs(id)).length >= 1) break;
+            await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.ok(attempts >= 2, `async backend write failure must retry, got attempts=${attempts}`);
+        assert.ok((await realBackend.getRefs(id)).length >= 1, "retried async write must persist at least 1 ref");
+    } finally {
+        socket.destroy();
+        store.cancelAll();
+        await store.closeQuietlyAsync();
+        rmrf(dir);
+    }
+});
+
+test("canonical & WS continuation: preserves own __proto__ keys instead of swallowing them", () => {
+    const itemA = JSON.parse(
+        '{"type":"message","id":"msg_p1","role":"assistant","status":"completed","__proto__":{"top":"v1"},"metadata":{"turn_id":"t1","__proto__":{"m":"a"}},"internal_chat_message_metadata_passthrough":{"turn_id":"t1","create_time":1798291180.5,"__proto__":{"p":"x"}},"content":[{"type":"output_text","text":"hi"}]}',
+    ) as Record<string, unknown>;
+    const normalizedA = normalizeResponsesItemVolatileMetadata(itemA) as Record<string, unknown>;
+    assert.ok(Object.hasOwn(normalizedA, "__proto__"), "top-level own __proto__ must be preserved");
+    assert.deepEqual(Object.getOwnPropertyDescriptor(normalizedA, "__proto__")?.value, { top: "v1" });
+    const normMeta = normalizedA.metadata as Record<string, unknown>;
+    assert.ok(Object.hasOwn(normMeta, "__proto__"), "metadata own __proto__ must survive when turn_id is stripped");
+    assert.deepEqual(Object.getOwnPropertyDescriptor(normMeta, "__proto__")?.value, { m: "a" });
+    const normPass = normalizedA.internal_chat_message_metadata_passthrough as Record<string, unknown>;
+    assert.ok(Object.hasOwn(normPass, "__proto__"), "passthrough own __proto__ must survive volatile stripping");
+    assert.deepEqual(Object.getOwnPropertyDescriptor(normPass, "__proto__")?.value, { p: "x" });
+
+    // WS continuation: same __proto__ with changed turn_id -> delta; changed or removed __proto__ -> full.
+    const history = new ResponsesWsHistory();
+    const seedReq = { model: "gpt-5.2", input: [{ type: "message", role: "user", content: "q" }] };
+    history.commit(seedReq, { id: "resp_proto_1", status: "completed", output: [itemA] });
+    const sameProtoEcho = JSON.parse(
+        '{"type":"message","id":"msg_p1","role":"assistant","status":"completed","__proto__":{"top":"v1"},"metadata":{"turn_id":"t2","__proto__":{"m":"a"}},"internal_chat_message_metadata_passthrough":{"turn_id":"t2","create_time":1798299999.1,"__proto__":{"p":"x"}},"content":[{"type":"output_text","text":"hi"}]}',
+    ) as Record<string, unknown>;
+    const deltaReq = history.continuation({
+        model: "gpt-5.2",
+        input: [...seedReq.input, sameProtoEcho, { type: "message", role: "user", content: "next" }],
+    });
+    assert.equal(deltaReq.previous_response_id, "resp_proto_1", "matching own __proto__ with volatile churn must stay delta");
+
+    const changedProtoEcho = JSON.parse(
+        '{"type":"message","id":"msg_p1","role":"assistant","status":"completed","__proto__":{"top":"v1"},"metadata":{"turn_id":"t2","__proto__":{"m":"a"}},"internal_chat_message_metadata_passthrough":{"turn_id":"t2","create_time":1798299999.1,"__proto__":{"p":"changed"}},"content":[{"type":"output_text","text":"hi"}]}',
+    ) as Record<string, unknown>;
+    const fullChanged = history.continuation({
+        model: "gpt-5.2",
+        input: [...seedReq.input, changedProtoEcho, { type: "message", role: "user", content: "next" }],
+    });
+    assert.equal(fullChanged.previous_response_id, undefined, "changed own __proto__ must fall back to full");
+
+    const removedProtoEcho = JSON.parse(
+        '{"type":"message","id":"msg_p1","role":"assistant","status":"completed","__proto__":{"top":"v1"},"metadata":{"turn_id":"t2","__proto__":{"m":"a"}},"internal_chat_message_metadata_passthrough":{"turn_id":"t2","create_time":1798299999.1},"content":[{"type":"output_text","text":"hi"}]}',
+    ) as Record<string, unknown>;
+    const fullRemoved = history.continuation({
+        model: "gpt-5.2",
+        input: [...seedReq.input, removedProtoEcho, { type: "message", role: "user", content: "next" }],
+    });
+    assert.equal(fullRemoved.previous_response_id, undefined, "removed own __proto__ must fall back to full");
+
+    // Shadow digest divergence must also detect changed own __proto__ in passthrough and metadata.
+    const msgA = mkCodexMsg(1, itemA);
+    const msgChangedPass = mkCodexMsg(1, changedProtoEcho);
+    assert.deepEqual(
+        describeViewDivergence({ lastMessages: [msgA] }, { lastMessages: [msgChangedPass] }).keys,
+        ["lastMessages"],
+        "shadow divergence must detect changed own __proto__ inside passthrough",
+    );
+    const changedMetaEcho = JSON.parse(
+        '{"type":"message","id":"msg_p1","role":"assistant","status":"completed","__proto__":{"top":"v1"},"metadata":{"turn_id":"t2","__proto__":{"m":"b"}},"internal_chat_message_metadata_passthrough":{"turn_id":"t2","create_time":1798299999.1,"__proto__":{"p":"x"}},"content":[{"type":"output_text","text":"hi"}]}',
+    ) as Record<string, unknown>;
+    assert.deepEqual(
+        describeViewDivergence({ lastMessages: [msgA] }, { lastMessages: [mkCodexMsg(1, changedMetaEcho)] }).keys,
+        ["lastMessages"],
+        "shadow divergence must detect changed own __proto__ inside metadata",
+    );
 });
 
 function mkCodexMsg(i: number, rawOverride?: Record<string, unknown>): CoreMessage {

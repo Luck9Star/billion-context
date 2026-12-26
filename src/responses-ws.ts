@@ -456,7 +456,7 @@ function cacheDiagnosticHash(text: string): string {
 
 interface ActiveExchange {
     responseId?: string;
-    interrupt?: { responseId: string; settled: boolean; outcome?: "accepted" | "rejected"; timer?: ReturnType<typeof setTimeout> };
+    interrupt?: { responseId: string; settled: boolean; outcome?: "accepted" | "failed"; timer?: ReturnType<typeof setTimeout> };
     terminalPending?: { type: string; completed?: JsonObject };
     finishTerminal: (reasonOverride?: string) => void;
     fail: (error: Error, reason?: string) => void;
@@ -670,11 +670,14 @@ export class ResponsesWsUpstream {
                 activeExchange.terminalPending = undefined;
                 const termType = pending?.type ?? "";
                 const termCompleted = pending?.completed;
+                const interrupted = activeExchange.interrupt !== undefined;
                 const outcome = activeExchange.interrupt?.outcome;
                 clean();
                 if (reasonOverride) {
                     this.resetHistory(reasonOverride);
-                } else if (termCompleted && (outcome === "rejected" || termType === "response.completed")) {
+                } else if (interrupted) {
+                    this.resetHistory(outcome === "accepted" ? "interrupt-accepted" : outcome === "failed" ? "interrupt-failed" : "interrupt");
+                } else if (termCompleted && termType === "response.completed") {
                     this.history.clear();
                     this.history.commit(body, termCompleted);
                 } else {
@@ -726,6 +729,35 @@ export class ResponsesWsUpstream {
                         return;
                     }
                     if (!object(frame) || typeof frame.type !== "string") throw new Error("Invalid Responses WebSocket event");
+                    if (frame.type === "response.interrupt.accepted" || frame.type === "response.interrupt.failed") {
+                        const pendingInt = activeExchange.interrupt;
+                        const ackId = typeof frame.response_id === "string" && frame.response_id.length > 0 ? frame.response_id : undefined;
+                        if (!pendingInt || pendingInt.settled || ackId === undefined || ackId !== pendingInt.responseId) {
+                            this.log("debug", `upstream interrupt ack dropped type=${frame.type} response_id=${ackId ?? "<missing>"} active_interrupt=${pendingInt?.responseId ?? "none"} settled=${pendingInt?.settled ?? false}`);
+                            return;
+                        }
+                        pendingInt.settled = true;
+                        pendingInt.outcome = frame.type === "response.interrupt.accepted" ? "accepted" : "failed";
+                        clearTimeout(pendingInt.timer);
+                        pendingInt.timer = undefined;
+                        if (stream === true) {
+                            if (!settled) {
+                                settled = true;
+                                const readable = new ReadableStream<Uint8Array>({
+                                    start: c => { controller = c; },
+                                    cancel: () => { fail(new DOMException("Aborted", "AbortError"), "response-cancel"); this.close("response-cancel"); },
+                                }, { highWaterMark: this.requestBytes, size: chunk => chunk.byteLength });
+                                resolve(new Response(readable, { headers: { "content-type": "text/event-stream" } }));
+                            }
+                            const block = `event: ${frame.type}\ndata: ${event.data}\n\n`;
+                            const desired = controller?.desiredSize ?? 0;
+                            retained = desired > 0 ? this.requestBytes - desired : retained + Buffer.byteLength(block);
+                            controller?.enqueue(encoder.encode(block));
+                            if (retained > 2 * this.requestBytes) throw new Error("Responses WebSocket upstream buffer limit exceeded");
+                        }
+                        if (activeExchange.terminalPending) finishTerminal();
+                        return;
+                    }
                     if ((frame.type === "response.created" || (frame.type === "response.in_progress" && !activeExchange.responseId)) && object(frame.response) && typeof frame.response.id === "string" && frame.response.id.length > 0) {
                         activeExchange.responseId = frame.response.id;
                     }
@@ -792,18 +824,6 @@ export class ResponsesWsUpstream {
                     retained = desired > 0 ? this.requestBytes - desired : retained + Buffer.byteLength(block);
                     controller?.enqueue(encoder.encode(block));
                     if (retained > 2 * this.requestBytes) throw new Error("Responses WebSocket upstream buffer limit exceeded");
-                    if (frame.type === "response.interrupt.accepted" || frame.type === "response.interrupt.rejected") {
-                        const pendingInt = activeExchange.interrupt;
-                        const ackId = typeof frame.response_id === "string" ? frame.response_id : undefined;
-                        if (pendingInt && !pendingInt.settled && (ackId === undefined || ackId === pendingInt.responseId)) {
-                            pendingInt.settled = true;
-                            pendingInt.outcome = frame.type === "response.interrupt.accepted" ? "accepted" : "rejected";
-                            clearTimeout(pendingInt.timer);
-                            pendingInt.timer = undefined;
-                            if (activeExchange.terminalPending) finishTerminal();
-                        }
-                        return;
-                    }
                     if (frame.type === "response.completed" || frame.type === "response.failed" || frame.type === "response.incomplete" || frame.type === "error") {
                         if (frame.type === "error" && activeExchange.terminalPending) {
                             finishTerminal("upstream-error");
@@ -858,6 +878,7 @@ class ResponsesWsResponse extends http.ServerResponse {
     response?: JsonObject;
     restoredOutputItems = 0;
     terminal = false;
+    interrupted = false;
 
     constructor(req: http.IncomingMessage, private readonly peer: WebSocket) {
         super(req);
@@ -902,6 +923,7 @@ class ResponsesWsResponse extends http.ServerResponse {
             if (!data || data === "[DONE]") continue;
             const frame: unknown = JSON.parse(data);
             if (object(frame)) {
+                if (frame.type === "response.interrupt.accepted" || frame.type === "response.interrupt.failed") this.interrupted = true;
                 const completed = this.output.observe(frame);
                 if (completed) {
                     this.response = completed;
@@ -1011,12 +1033,13 @@ export class ResponsesWsSession implements WsBridgeSession {
                 }
                 const sent = this.transport.sendInterrupt(responseId, frameText);
                 if (sent.ok) {
+                    if (this.active) this.active.interrupted = true;
                     this.context.log("debug", `client control frame forwarded while busy type=${frameType} response_id=${responseId}`);
                     return;
                 }
                 this.context.log("warn", `client interrupt rejected reason=${sent.reason} response_id=${responseId}`);
                 if (peer.readyState === WebSocket.OPEN) {
-                    peer.send(JSON.stringify({ type: "response.interrupt.rejected", response_id: responseId }));
+                    peer.send(JSON.stringify({ type: "response.interrupt.failed", response_id: responseId }));
                 }
                 return;
             }
@@ -1203,7 +1226,10 @@ export class ResponsesWsSession implements WsBridgeSession {
         void withFetchTransport((url, options) => this.transport.fetch(url, options), async () => {
             try {
                 await this.context.dispatch(req, res);
-                if (res.response) {
+                if (res.interrupted) {
+                    this.history.clear();
+                    this.context.log("debug", "client checkpoint reset reason=interrupt");
+                } else if (res.response) {
                     this.history.commit(body, res.response, {
                         tailSig: computeTailSig(body) ?? undefined,
                         continuedId: deltaContinuation?.id,
