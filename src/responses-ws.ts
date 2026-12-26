@@ -174,6 +174,8 @@ function comparable(item: unknown): unknown {
     if (!object(item)) return item;
     const result = { ...item };
     delete result.status;
+    // fc_* id is assigned on the server item; the client echo omits it, so keeping it fails the prefix proof every turn (#9290).
+    delete result.id;
     if (!result.type && typeof result.role === "string") result.type = "message";
     return result;
 }

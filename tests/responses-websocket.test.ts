@@ -45,6 +45,14 @@ test("WS history: expand deltas, exact-prefix continuation, and reset after a fo
     assert.deepEqual(history.continuation(next), { model: "m", previous_response_id: "resp_1", input: [user("new")] });
     const folded = { ...next, input: [user("summary"), ...output, user("new")] };
     assert.deepEqual(history.continuation(folded), folded);
+    const call = { type: "function_call", name: "shell", arguments: "{}", call_id: "call_1", id: "fc_1" };
+    const echoed = { type: "function_call", name: "shell", arguments: "{}", call_id: "call_1" };
+    const idHistory = new ResponsesWsHistory();
+    idHistory.commit({ model: "m", input: [user("old")] }, { id: "resp_fc", status: "completed", output: [call] });
+    const clientNext = { model: "m", input: [user("old"), echoed, user("new")] };
+    assert.deepEqual(idHistory.continuation(clientNext), { model: "m", previous_response_id: "resp_fc", input: [user("new")] });
+    const changed = { model: "m", input: [user("old"), { ...echoed, arguments: "{\"x\":1}" }, user("new")] };
+    assert.deepEqual(idHistory.continuation(changed), changed);
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "unknown", input: [] }), /previous_response_not_found/);
     history.commit(next, { id: "failed", status: "failed", output: [] });
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "failed", input: [] }), /previous_response_not_found/);
