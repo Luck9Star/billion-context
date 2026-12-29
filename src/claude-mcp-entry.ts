@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { waitForProxyVersion } from "./agent/shared.js";
 import { resolveProxyOrigin, runMcpStdio, setClaudeSessionResolver, watchClaudeSession } from "./mcp.js";
 import { configureLogger, log as teeLog } from "./logger.js";
 import { configureLogRetention } from "./log-retention.js";
@@ -230,6 +231,8 @@ export async function main(opts: WatchdogDeps & { runStdio?: () => void } = {}):
     // URL wins (settings.json), then the installer pin / live discovery.
     const state: MutableWatchdogState = { origin: readClaudeManagedBaseUrl() ?? resolveProxyOrigin(), failures: 0 };
     startWatchdog(state, plan, log, opts);
+    // Claude can start MCP before its SessionStart hook has the proxy listening.
+    await waitForProxyVersion(resolveProxyOrigin());
     (opts.runStdio ?? runMcpStdio)();
 }
 
