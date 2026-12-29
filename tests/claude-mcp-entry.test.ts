@@ -6,7 +6,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { main, startWatchdog, watchdogTick, type MutableWatchdogState, type WatchdogDeps } from "../src/claude-mcp-entry.ts";
@@ -266,29 +268,41 @@ test("main: passthrough posture (opt-out) serves tools only", async () => {
     }
 });
 
-test("main: native posture arms the watchdog on the managed-block origin", async () => {
+test("main: native posture waits for the cold proxy before serving MCP", async (t) => {
     const box = sandbox();
-    fs.writeFileSync(box.settings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: `${ORIGIN}/bili/https://api.anthropic.com` } }));
-    let stdio = 0;
-    const probes: string[] = [];
-    try {
-        await withEnv(
-            { NODE_TEST_CONTEXT: undefined, BILI_NATIVE_CLAUDE: undefined, BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PROVIDER_REWRITES: undefined, BILI_MCP_PROXY: undefined },
-            async () => {
-                await main({
-                    runStdio: () => { stdio += 1; },
-                    probe: async (o) => { probes.push(o); return true; },
-                    intervalMs: 5,
-                });
-                const deadline = Date.now() + 5000;
-                while (probes.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
-                assert.ok(probes.length >= 1, "watchdog armed and probing");
-                assert.equal(probes[0], ORIGIN, "tracks the origin the running session dialed");
-            },
-        );
-    } finally {
+    let manifests = 0;
+    const proxy = http.createServer((req, res) => {
+        if (req.url !== "/__bili/plugin/manifest") return void res.writeHead(404).end();
+        if (++manifests === 1) return void res.writeHead(503).end();
+        res.writeHead(200, { "content-type": "application/json" }).end('{"version":"0.1.219"}');
+    });
+    t.after(async () => {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
         rmrf(box.dir);
-    }
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    const address = proxy.address();
+    assert.ok(address && typeof address === "object");
+    const origin = `http://127.0.0.1:${address.port}`;
+    fs.writeFileSync(box.settings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: `${origin}/bili/https://api.anthropic.com` } }));
+    const probes: string[] = [];
+    let manifestsAtStdio: number | undefined;
+    await withEnv(
+        { NODE_TEST_CONTEXT: undefined, BILI_NATIVE_CLAUDE: undefined, BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PROVIDER_REWRITES: undefined, BILI_MCP_PROXY: origin },
+        async () => {
+            await main({
+                runStdio: () => { manifestsAtStdio = manifests; },
+                probe: async (o) => { probes.push(o); return true; },
+                intervalMs: 5,
+            });
+            assert.equal(manifestsAtStdio, 2, "MCP started before the manifest was available");
+            const deadline = Date.now() + 5000;
+            while (probes.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+            assert.ok(probes.length >= 1, "watchdog armed and probing");
+            assert.equal(probes[0], origin, "tracks the origin the running session dialed");
+        },
+    );
 });
 
 // — installer MCP face migration (fake claude CLI that logs its invocations) —

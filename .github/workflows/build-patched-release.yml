@@ -8,7 +8,7 @@ on:
       release_tag:
         description: GitHub Release tag to publish
         required: false
-        default: v0.1.219-patched.4
+        default: v0.1.219-patched.5
 
 permissions:
   contents: write
@@ -43,6 +43,7 @@ jobs:
       - name: Run targeted regression tests
         run: |
           node --import ./tests/preload-test-env.mjs --import tsx --test \
+            tests/claude-mcp-entry.test.ts \
             tests/duplicate-tail-row-alignment.test.ts \
             tests/external-summary-http.test.ts \
             tests/external-summary-input-budget.test.ts \
@@ -87,16 +88,17 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/v0.1.219-patched'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.4' }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.219-patched.5' }}
         run: |
           cat > release-notes.md << 'EOF'
           Patched build based on `ranxianglei/billion-context` tag `v0.1.219` (`9c4e7d4b4e6df7272387fee4f18ad6fac55d2c8b`).
           `package.json` version intentionally remains `0.1.219` for seamless upgrade when upstream publishes `v0.1.220`.
           Built with `BILI_DATA_CHANNEL=main npm run build`.
 
-          Included fixes (21):
+          Included fixes (22):
           - PR #5597: skip `bili:ref-floor` when inverting refs into `byRef` (stops permanent `DIGEST DRIFT` / full re-ingest write amplification)
           - Issue #6058 tuning: `WAL_CHECKPOINT_EVERY_INGESTS` raised to `100`
           - PR #8903: read only the 100-byte header in `dbFileIsAlreadyWal`
@@ -118,6 +120,7 @@ jobs:
           - Issues #9290/#9293 (subset): strip transport `fc_*` ids before the Codex WS continuation proof so a live session sends a delta instead of the full history every turn
           - `/__bili/memory` now reports `process.heapSizeLimitBytes` (`v8` `heap_size_limit`)
           - Issue #5293 (follow-up): a client hangup after the terminal frame (`message_stop` / `[DONE]`, omp closes the socket on completion) is a completed turn, not an abort — no `abortReanchor` stamp, so the flat-growth nudge cadence is no longer reset on every turn
+          - Issue #5001 (Claude-only backport): wait for the cold proxy before exposing the MCP tools.
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" billion-context-0.1.219-patched.tgz billion-context-0.1.219-patched.tgz.sha256 --clobber
